@@ -35,6 +35,41 @@ function getWasmMemory() {
     throw new Error("Emscripten memory buffer not found.");
 }
 
+const RANGE_FETCH_TIMEOUT_MS = 15000;
+
+class FetchWatchdog {
+    constructor(timeoutMs, externalSignal) {
+        this.controller = new AbortController();
+        this.timeoutMs = timeoutMs;
+        this._timer = null;
+        this._externalSignal = externalSignal || null;
+        this._onExternalAbort = () => this.controller.abort(externalSignal.reason);
+
+        if (this._externalSignal) {
+            if (this._externalSignal.aborted) this.controller.abort(this._externalSignal.reason);
+            else this._externalSignal.addEventListener('abort', this._onExternalAbort);
+        }
+        this.bump();
+    }
+
+    get signal() { return this.controller.signal; }
+
+    bump() {
+        clearTimeout(this._timer);
+        this._timer = setTimeout(() => {
+            this.controller.abort(new DOMException(
+                `No response/activity for ${this.timeoutMs}ms — treating connection as stalled.`,
+                'TimeoutError'
+            ));
+        }, this.timeoutMs);
+    }
+
+    dispose() {
+        clearTimeout(this._timer);
+        if (this._externalSignal) this._externalSignal.removeEventListener('abort', this._onExternalAbort);
+    }
+}
+
 class MKVFetcher {
     constructor(source) {
         this.source = source;
@@ -50,32 +85,72 @@ class MKVFetcher {
             return;
         }
 
-        try {
-            const res = await fetch(this.source, {
-                method: 'HEAD',
-                signal: AbortSignal.timeout(3000)
-            });
-            const length = parseInt(res.headers.get('content-length'));
-            if (length && !isNaN(length)) {
-                this.size = length;
-                return;
-            }
-        } catch (e) {
-            console.warn("HEAD request ignored or timed out. Dropping to GET fallback...");
-        }
+        let finalSize = null;
 
+        // Phase 1: Try HEAD
         try {
             const controller = new AbortController();
-            const res = await fetch(this.source, {
-                headers: { 'Range': 'bytes=0-0' },  // returns a 206 with bytes 0-end (all of them)
-                signal: controller.signal
-            });
-            const cr = res.headers.get('content-range');
-            if (cr) this.size = parseInt(cr.split('/')[1]);
-            controller.abort();
+            const timeoutId = setTimeout(() => controller.abort(), 3000);
+            const headRes = await fetch(this.source, { method: 'HEAD', signal: controller.signal });
+            clearTimeout(timeoutId);
+
+            const length = parseInt(headRes.headers.get('content-length'));
+            // Safety check: Ensure length is a valid number larger than 1 byte
+            if (length && length > 1) finalSize = length;
         } catch (e) {
-            console.warn("Could not fetch file size. Engine will run in blind mode.");
+            console.log("🌐 [Network] HEAD failed or timed out.");
         }
+
+        // Phase 2: The 1-Byte Range Request
+        if (!finalSize) {
+            const watchdog = new FetchWatchdog(RANGE_FETCH_TIMEOUT_MS, null);
+            try {
+                const getRes = await fetch(this.source, {
+                    headers: { 'Range': 'bytes=0-0' },
+                    signal: watchdog.signal
+                });
+                const contentRange = getRes.headers.get('content-range');
+
+                if (contentRange) {
+                    const totalSize = contentRange.split('/')[1];
+                    if (totalSize && totalSize !== '*') finalSize = parseInt(totalSize, 10);
+                }
+
+                if (getRes.body) await getRes.body.cancel().catch(() => { });
+            } catch (e) {
+                console.log("🌐 [Network] Range probe failed or timed out.");
+            } finally {
+                watchdog.dispose();
+            }
+        }
+
+        // Phase 3: The Aborted GET (Ultimate CORS Failsafe)
+        if (!finalSize) {
+            console.log("🌐 [Network] Range hidden. Falling back to aborted GET.");
+            const watchdog = new FetchWatchdog(RANGE_FETCH_TIMEOUT_MS, null);
+            try {
+                const getRes = await fetch(this.source, { signal: watchdog.signal });
+                const length = parseInt(getRes.headers.get('content-length'));
+
+                if (length && length > 1) finalSize = length;
+
+                if (getRes.body) await getRes.body.cancel().catch(() => { });
+                watchdog.controller.abort(); // we only wanted the headers — cut the body now that we have them
+            } catch (e) { }
+            finally {
+                watchdog.dispose();
+            }
+        }
+
+        // Apply size or fallback to blind mode
+        if (finalSize) {
+            this.size = finalSize;
+            console.log(`✅ File size locked in at: ${(finalSize / 1024 / 1024).toFixed(2)} MB`);
+        } else {
+            console.warn("⚠️ Could not fetch file size. Running in blind mode.");
+            this.size = Infinity;
+        }
+        console.log(this.size);
     }
 
     // FINDS THE SEEK TABLE (skip indexes) FROM THE SeekID (table of contents)
@@ -86,15 +161,26 @@ class MKVFetcher {
         if (this.type === 'file') {
             return new Uint8Array(await this.source.slice(start, end).arrayBuffer());
         } else {
-            const res = await fetch(this.source, {
-                headers: { 'Range': `bytes=${start}-${end - 1}` },
-                signal: signal
-            });
-            if (!res.ok) {
-                if (res.status === 416) return new Uint8Array(0);
-                throw new Error(`HTTP Error ${res.status} for range ${start}-${end - 1}`);
+            // NOTE: this used to just forward `signal` straight to fetch(). Some callers
+            // (e.g. the Cues/seek-table lookup in preload()) pass signal=null, which meant
+            // those requests could never time out or be cancelled — a stalled response on
+            // that particular byte range would hang forever. FetchWatchdog always applies
+            // its own timeout on top of whatever signal (or lack of one) was passed in.
+            const watchdog = new FetchWatchdog(RANGE_FETCH_TIMEOUT_MS, signal);
+            try {
+                const res = await fetch(this.source, {
+                    headers: { 'Range': `bytes=${start}-${end - 1}` },
+                    signal: watchdog.signal
+                });
+                if (!res.ok) {
+                    if (res.status === 416) return new Uint8Array(0);
+                    throw new Error(`HTTP Error ${res.status} for range ${start}-${end - 1}`);
+                }
+                watchdog.bump(); // headers are in — give the body download its own fresh window
+                return new Uint8Array(await res.arrayBuffer());
+            } finally {
+                watchdog.dispose();
             }
-            return new Uint8Array(await res.arrayBuffer());
         }
     }
 
@@ -104,35 +190,55 @@ class MKVFetcher {
         if (start >= end) return;
 
         let streamObj;
+        let watchdog = null;
         if (this.type === 'file') {
             streamObj = this.source.slice(start, end).stream();
         } else {
-            const res = await fetch(this.source, {
-                headers: { 'Range': `bytes=${start}-${end - 1}` },
-                signal: signal
-            });
+            // Same stalled-connection risk as read(), but here we can do better:
+            // once bytes start flowing we reset the deadline on every chunk, so a
+            // connection has to go fully silent (not just slow) to get killed.
+            watchdog = new FetchWatchdog(RANGE_FETCH_TIMEOUT_MS, signal);
+            let res;
+            try {
+                res = await fetch(this.source, {
+                    headers: { 'Range': `bytes=${start}-${end - 1}` },
+                    signal: watchdog.signal
+                });
+            } catch (err) {
+                watchdog.dispose();
+                throw err;
+            }
             if (!res.ok) {
+                watchdog.dispose();
                 if (res.status === 416) return;
                 throw new Error(`HTTP Error ${res.status} for range ${start}-${end - 1}`);
             }
+            watchdog.bump(); // headers are in — the body reads below will keep bumping this
             streamObj = res.body;
         }
 
-        console.log(`🌐 [Network] Opening stream: bytes=${start}-${end - 1}`);
-
         const reader = streamObj.getReader();
+        let naturallyFinished = false; // Track if the chunk completed gracefully
+
         try {
             while (true) {
                 const { done, value } = await reader.read();
-                if (done) break;
+                if (watchdog) watchdog.bump(); // saw activity — push the stall deadline back out
+                if (done) {
+                    naturallyFinished = true; // The chunk is 100% downloaded
+                    break;
+                }
                 yield value;
             }
         } catch (err) {
+            // AbortError = a real cancellation (seek/destroy/track switch) — end quietly.
+            // Anything else, including our own TimeoutError from a stalled connection,
+            // propagates up so callers (e.g. _streamLoop's retry/backoff) can react to it.
             if (err.name !== 'AbortError') throw err;
         } finally {
             reader.releaseLock();
-            // 🛑 THE FIX: Forcefully kill the HTTP connection when we stop reading!
-            if (streamObj && typeof streamObj.cancel === 'function') {
+            if (watchdog) watchdog.dispose();
+            if (!naturallyFinished && streamObj && typeof streamObj.cancel === 'function') {
                 streamObj.cancel().catch(() => { });
             }
         }
@@ -167,19 +273,19 @@ function readVintJS(buffer, offset, maxOffset) {
 function patchSegmentToUnknown(buffer) {
     // Search for the main MKV Segment ID: 0x18 0x53 0x80 0x67
     for (let i = 0; i < buffer.length - 8; i++) {
-        if (buffer[i] === 0x18 && buffer[i + 1] === 0x53 && 
+        if (buffer[i] === 0x18 && buffer[i + 1] === 0x53 &&
             buffer[i + 2] === 0x80 && buffer[i + 3] === 0x67) {
-            
+
             const vintOffset = i + 4;
             const vint = readVintJS(buffer, vintOffset, buffer.length);
-            
+
             if (vint && vint.length > 0) {
                 console.log(`🔨 [Patch] Found Segment at byte ${i}. Patching ${vint.length}-byte size to 'Unknown'...`);
-                
+
                 // An "Unknown" size in EBML is represented by setting all payload bits to 1.
                 // This calculates the correct leading bits for the existing byte length:
                 buffer[vintOffset] = 0xFF >> (vint.length - 1);
-                
+
                 // Fill all subsequent bytes of the size integer with 1s (0xFF)
                 for (let j = 1; j < vint.length; j++) {
                     buffer[vintOffset + j] = 0xFF;
@@ -255,7 +361,7 @@ class Demuxer {
 class CoreEngine {
     constructor() {
         this.video = null;
-        this.chunkSize = 5 * 1024 * 1024;
+        this.chunkSize = 10 * 1024 * 1024;
 
         this.downloadBuffer = [];
         this.isRecording = false;
@@ -395,7 +501,6 @@ class CoreEngine {
     async preload(fetcher) {
         this._resetState();
         this.sourceInput = fetcher;
-        await this.sourceInput.init();
 
         this.log("Probing for MKV clusters...");
 
@@ -416,11 +521,13 @@ class CoreEngine {
             const probeController = new AbortController();
             let jumped = false;
 
-            console.log(`🔍 [Probe] Starting scan at file offset: ${absoluteFileOffset}`); // ADD THIS
+            // 1. Calculate a bounded end to stop ghost connections
+            const probeEnd = Math.min(absoluteFileOffset + capacity, this.sourceInput.size);
 
             try {
-                for await (const chunk of this.sourceInput.stream(absoluteFileOffset, this.sourceInput.size, probeController.signal)) {
-                    console.log(`🧠 [Probe] Copying ${chunk.length} bytes to WASM RAM. Current Buffer: ${currentSize}`); // ADD THIS
+                // 2. Request only up to probeEnd instead of this.sourceInput.size
+                for await (const chunk of this.sourceInput.stream(absoluteFileOffset, probeEnd, probeController.signal)) {
+                    console.log(`🧠 [Probe] Copying ${chunk.length} bytes to WASM RAM. Current Buffer: ${currentSize}`);
 
                     if (currentSize + chunk.length > capacity) {
                         let oldPtr = ptr;
@@ -446,7 +553,7 @@ class CoreEngine {
                     for (let i = scanStart; i < currentSize - 4; i++) {
                         if (wasmHeap[i] === 0x1F && wasmHeap[i + 1] === 0x43 &&
                             wasmHeap[i + 2] === 0xB6 && wasmHeap[i + 3] === 0x75) {
-                            console.log(`🎯 [Probe] CLUSTER FOUND at absolute offset: ${absoluteFileOffset - currentSize + i}`); // ADD THIS
+                            console.log(`[Probe] CLUSTER FOUND at absolute offset: ${absoluteFileOffset - currentSize + i}`); // ADD THIS
 
                             clusterFound = true;
                             this.firstClusterOffset = absoluteFileOffset - currentSize + i;
@@ -490,15 +597,11 @@ class CoreEngine {
 
         patchSegmentToUnknown(wasmHeap);
 
-        console.log("🚀 [Debug] Slicing initial headers...");
-        // 2. Because wasmHeap was patched, this slice now safely stores the "Unknown" size
         this.initialHeaderData = wasmHeap.slice(0, firstClusterIndex);
 
-        console.log("🚀 [Debug] Calling Rust JSON parser...");
         let jsonPtr = wasm._get_mkv_info_fast_json(ptr, currentSize);
 
         const jsonStr = wasm.UTF8ToString(jsonPtr);
-        console.log("🚀 [Debug] Rust returned JSON:", jsonStr);
 
         this.mkvHeader = JSON.parse(jsonStr);
         wasm._free_string(jsonPtr);
@@ -509,11 +612,9 @@ class CoreEngine {
             : null;
 
         if (!videoTrack) {
-            console.error("❌ [Debug] FATAL: Rust failed to find a video track! The MKV headers might be corrupted from the attachment jump.");
+            console.error(" [Debug] FATAL: Rust failed to find a video track! The MKV headers might be corrupted from the attachment jump.");
             return;
         }
-
-        console.log(`🚀 [Debug] Video Track Found: ${videoTrack.codec_id}`);
 
         if (videoTrack.codec_id !== "V_MPEG4/ISO/AVC" && videoTrack.codec_id !== "V_MPEGH/ISO/HEVC") {
             this.log(`Critical: Unsupported video codec ${videoTrack.codec_id}`);
@@ -530,8 +631,6 @@ class CoreEngine {
             throw new Error("Unsupported video codec.");
         }
 
-        console.log("🚀 [Debug] Checking for Cues...");
-        
         if (this.mkvHeader.cues_position) {
             const pos = Number(this.mkvHeader.cues_position);
 
@@ -566,8 +665,6 @@ class CoreEngine {
             wasm._free_string(cJsonPtr);
             wasm._free_memory(cPtr, cuesData.length);
         }
-        
-        console.log("🚀 [Debug] Cues processed successfully.");
 
         const audioId = audioTrack ? BigInt(audioTrack.track_number) : 0n;
         this.demuxer = new Demuxer(
@@ -707,8 +804,6 @@ class CoreEngine {
                 // THE NEW DYNAMIC RAM LIMITER
                 let limit = this.video ? (bufferedEnd - this.video.currentTime) : bufferedEnd;
 
-                // 1. Calculate the average bytes per second of the current video
-                // (Using Math.max to prevent divide-by-zero if the duration header is missing)
                 const durationSeconds = Math.max(this.mkvHeader.duration, 1);
                 const bytesPerSecond = this.sourceInput.size / durationSeconds;
 

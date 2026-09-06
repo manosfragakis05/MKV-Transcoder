@@ -100,7 +100,7 @@ pub extern "C" fn free_segment(ptr: *mut u8, size: usize) {
 
 #[no_mangle]
 pub extern "C" fn get_mkv_info_fast_json(ptr: *const u8, len: usize) -> *mut c_char {
-    println!("🦀 [Rust] Parsing started. Buffer size: {}", len);
+    //println!("🦀 [Rust] Parsing started. Buffer size: {}", len);
     let mkv_data = unsafe { std::slice::from_raw_parts(ptr, len) };
     let iterator = WebmIterator::new(mkv_data, &[]);
     let mut tracks: Vec<MkvTrackInfo> = Vec::new();
@@ -119,7 +119,7 @@ pub extern "C" fn get_mkv_info_fast_json(ptr: *const u8, len: usize) -> *mut c_c
     let mut t_width = 0;
     let mut t_height = 0;
     let mut t_private = Vec::new();
-    let mut t_lang = String::from("und");
+    let mut t_lang = String::from("eng");
 
     let mut t_sample_rate = 48000.0;
     let mut t_channels = 2;
@@ -184,7 +184,7 @@ pub extern "C" fn get_mkv_info_fast_json(ptr: *const u8, len: usize) -> *mut c_c
                 }
             }
             Ok(MatroskaSpec::TrackEntry(_)) => {
-                println!("🦀 [Rust] Saving Track: {} ({})", t_num, t_codec);
+                //println!("🦀 [Rust] Saving Track: {} ({})", t_num, t_codec);
                 if t_num > 0 {
                     let final_codec = get_codec_string(&t_codec, &t_private);
                     tracks.push(MkvTrackInfo {
@@ -208,16 +208,16 @@ pub extern "C" fn get_mkv_info_fast_json(ptr: *const u8, len: usize) -> *mut c_c
                 t_width = 0;
                 t_height = 0;
                 t_private.clear();
-                t_lang = "und".into();
+                t_lang = "eng".into();
                 t_sample_rate = 48000.0;
                 t_channels = 2;
             }
             Ok(MatroskaSpec::TrackNumber(num)) => {
-                println!("🦀 [Rust] Found TrackNumber: {}", num);
+                //println!("🦀 [Rust] Found TrackNumber: {}", num);
                 t_num = num;
             }
             Ok(MatroskaSpec::TrackType(t)) => {
-                println!("🦀 [Rust] Found TrackType: {}", t);
+                //println!("🦀 [Rust] Found TrackType: {}", t);
                 t_type = if t == 1 {
                     "video".into()
                 } else if t == 2 {
@@ -229,11 +229,11 @@ pub extern "C" fn get_mkv_info_fast_json(ptr: *const u8, len: usize) -> *mut c_c
                 }
             }
             Ok(MatroskaSpec::CodecID(id)) => {
-                println!("🦀 [Rust] Found CodecID: {}", id);
+                //println!("🦀 [Rust] Found CodecID: {}", id);
                 t_codec = id;
             }
             Ok(MatroskaSpec::CodecPrivate(data)) => {
-                println!("🦀 [Rust] Found CodecPrivate (Size: {} bytes)", data.len());
+                //println!("🦀 [Rust] Found CodecPrivate (Size: {} bytes)", data.len());
                 t_private = data;
             }
             Err(e) => {
@@ -250,7 +250,7 @@ pub extern "C" fn get_mkv_info_fast_json(ptr: *const u8, len: usize) -> *mut c_c
             _ => {}
         }
     }
-    println!("🦀 [Rust] Loop finished. Packaging JSON...");
+    //println!("🦀 [Rust] Loop finished. Packaging JSON...");
 
     if t_num > 0 {
         let final_codec = get_codec_string(&t_codec, &t_private);

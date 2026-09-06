@@ -166,8 +166,11 @@
         import { MKVPlayer } from './mkv_lib.js';
 
         let player = new MKVPlayer(document.getElementById('videoPlayer'));
+        let isStarting = false; // The UI Lock
 
         document.getElementById('startBtn').addEventListener('click', async () => {
+            if (isStarting) return;
+
             const fileInput = document.getElementById('localFileInput').files[0];
             const urlInput = document.getElementById('urlInput').value;
             const targetSource = fileInput ? fileInput : urlInput;
@@ -177,51 +180,59 @@
                 return;
             }
 
-            await player.destroy();
+            isStarting = true; // Lock the button
+            document.getElementById('startBtn').innerText = "Loading...";
 
-            const container = document.getElementById('videoContainer');
-            container.replaceChildren();
+            try {
+                await player.destroy();
 
-            const newVideo = document.createElement('video');
-            newVideo.id = 'videoPlayer';
-            newVideo.playsInline = true;
-            newVideo.controls = true;
+                const container = document.getElementById('videoContainer');
+                container.replaceChildren();
 
-            container.appendChild(newVideo);
+                const newVideo = document.createElement('video');
+                newVideo.id = 'videoPlayer';
+                newVideo.playsInline = true;
+                newVideo.controls = true;
 
-            player = new MKVPlayer(newVideo);
-            await player.load(targetSource);
+                container.appendChild(newVideo);
 
-            newVideo.style.display = 'block';
-            document.getElementById('trackControls').style.display = 'block';
-            document.getElementById('downloadBtn').style.display = 'block';
+                player = new MKVPlayer(newVideo);
+                await player.load(targetSource);
 
-            player.play();
+                newVideo.style.display = 'block';
+                document.getElementById('trackControls').style.display = 'block';
+                document.getElementById('downloadBtn').style.display = 'block';
 
-            // Audio UI
-            const audiotracks = player.getAudioTracks();
-            const audioselect = document.getElementById('audioTrackSelect');
-            audioselect.innerHTML = '';
-            audiotracks.forEach(t => {
-                const opt = document.createElement('option');
-                opt.value = t.track_number;
-                opt.innerText = `Track ${t.track_number}: ${t.codec_id} (${t.language})`;
-                audioselect.appendChild(opt);
-            });
+                player.play();
 
-            // Subtitle UI
-            const subtracks = player.getSubtitleTracks();
-            const subselect = document.getElementById('subtitleTrackSelect');
-            subselect.innerHTML = '';
-            subtracks.forEach(t => {
-                const opt = document.createElement('option');
-                opt.value = t.track_number;
-                opt.innerText = `Track ${t.track_number}: ${t.codec_id} (${t.language})`;
-                subselect.appendChild(opt);
-            });
+                // Audio UI
+                const audiotracks = player.getAudioTracks();
+                const audioselect = document.getElementById('audioTrackSelect');
+                audioselect.innerHTML = '';
+                audiotracks.forEach(t => {
+                    const opt = document.createElement('option');
+                    opt.value = t.track_number;
+                    opt.innerText = `Track ${t.track_number}: ${t.codec_id} (${t.language})`;
+                    audioselect.appendChild(opt);
+                });
+
+                // Subtitle UI (Added "Off" Option)
+                const subtracks = player.getSubtitleTracks();
+                const subselect = document.getElementById('subtitleTrackSelect');
+                subselect.innerHTML = '<option value="0">Off</option>';
+                subtracks.forEach((t, index) => {
+                    const opt = document.createElement('option');
+                    opt.value = t.track_number;
+                    opt.innerText = `Track ${t.track_number}: ${t.codec_id} (${t.language})`;
+                    if (index === 0) opt.selected = true; // Match the engine's default
+                    subselect.appendChild(opt);
+                });
+            } finally {
+                isStarting = false; // Unlock
+                document.getElementById('startBtn').innerText = "Start Player";
+            }
         });
 
-        // Audio Dropdown
         document.getElementById('audioTrackSelect').addEventListener('change', (e) => {
             player.setAudioTrack(e.target.value);
         });
@@ -230,29 +241,35 @@
             player.setSubtitleTrack(e.target.value);
         });
 
-        // Reset engine
         document.getElementById('stop-engine-btn').addEventListener('click', async () => {
             await player.destroy();
+            document.getElementById('trackControls').style.display = 'none';
+            document.getElementById('downloadBtn').style.display = 'none';
         });
 
-        downloadBtn.addEventListener('click', () => {
+        const downloadBtn = document.getElementById('downloadBtn');
+        downloadBtn.addEventListener('click', (e) => {
+            e.preventDefault(); // Stop the page from jumping
+
+            const activeVideo = document.getElementById('videoPlayer');
+
             player.toggleRecording(
-                // 1. The onStateChange Callback
                 (state) => {
                     if (state === "recording") {
-                        videoElement.style.opacity = "0.2";
-                        videoElement.style.pointerEvents = "none";
-
+                        if (activeVideo) {
+                            activeVideo.style.opacity = "0.2";
+                            activeVideo.style.pointerEvents = "none";
+                        }
                         downloadBtn.style.background = "#ff4444";
                     } else if (state === "stopped") {
-                        videoElement.style.opacity = "1";
-                        videoElement.style.pointerEvents = "auto";
-
+                        if (activeVideo) {
+                            activeVideo.style.opacity = "1";
+                            activeVideo.style.pointerEvents = "auto";
+                        }
                         downloadBtn.innerText = "⬇ Save MP4 to Device";
                         downloadBtn.style.background = "#28a745";
                     }
                 },
-                // 2. The onProgress Callback
                 (percent) => {
                     downloadBtn.innerText = `🛑 Stop (${percent}%)`;
                     downloadBtn.style.background = `linear-gradient(90deg, #ff4444 ${percent}%, #444444 ${percent}%)`;
