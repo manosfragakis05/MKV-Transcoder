@@ -13,7 +13,19 @@ extern "C" {
         extradata: *const u8,
         extradata_size: i32,
     ) -> i32;
+
     fn decode_audio(data_ptr: *const u8, data_size: i32) -> i32;
+
+    fn free_audio();
+}
+
+// Destoy the ffmpeg instance the exact millisecond a struct is destroyed
+impl Drop for Demuxer {
+    fn drop(&mut self) {
+        unsafe {
+            free_audio();
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -42,6 +54,14 @@ pub struct MkvHeader {
 pub struct CuePoint {
     pub time: f64,
     pub offset: u64,
+}
+
+#[derive(Serialize)]
+pub struct SubtitleCue {
+    pub track_id: u64,
+    pub start_ms: u64,
+    pub duration_ms: u64,
+    pub text: String,
 }
 
 // --- NEW ZERO-COPY MEMORY ALLOCATORS ---
@@ -80,6 +100,7 @@ pub extern "C" fn free_segment(ptr: *mut u8, size: usize) {
 
 #[no_mangle]
 pub extern "C" fn get_mkv_info_fast_json(ptr: *const u8, len: usize) -> *mut c_char {
+    println!("🦀 [Rust] Parsing started. Buffer size: {}", len);
     let mkv_data = unsafe { std::slice::from_raw_parts(ptr, len) };
     let iterator = WebmIterator::new(mkv_data, &[]);
     let mut tracks: Vec<MkvTrackInfo> = Vec::new();
@@ -163,6 +184,7 @@ pub extern "C" fn get_mkv_info_fast_json(ptr: *const u8, len: usize) -> *mut c_c
                 }
             }
             Ok(MatroskaSpec::TrackEntry(_)) => {
+                println!("🦀 [Rust] Saving Track: {} ({})", t_num, t_codec);
                 if t_num > 0 {
                     let final_codec = get_codec_string(&t_codec, &t_private);
                     tracks.push(MkvTrackInfo {
@@ -190,18 +212,35 @@ pub extern "C" fn get_mkv_info_fast_json(ptr: *const u8, len: usize) -> *mut c_c
                 t_sample_rate = 48000.0;
                 t_channels = 2;
             }
-            Ok(MatroskaSpec::TrackNumber(num)) => t_num = num,
+            Ok(MatroskaSpec::TrackNumber(num)) => {
+                println!("🦀 [Rust] Found TrackNumber: {}", num);
+                t_num = num;
+            }
             Ok(MatroskaSpec::TrackType(t)) => {
+                println!("🦀 [Rust] Found TrackType: {}", t);
                 t_type = if t == 1 {
                     "video".into()
                 } else if t == 2 {
                     "audio".into()
+                } else if t == 17 {
+                    "subtitle".into()
                 } else {
                     "other".into()
                 }
             }
-            Ok(MatroskaSpec::CodecID(id)) => t_codec = id,
-            Ok(MatroskaSpec::CodecPrivate(data)) => t_private = data,
+            Ok(MatroskaSpec::CodecID(id)) => {
+                println!("🦀 [Rust] Found CodecID: {}", id);
+                t_codec = id;
+            }
+            Ok(MatroskaSpec::CodecPrivate(data)) => {
+                println!("🦀 [Rust] Found CodecPrivate (Size: {} bytes)", data.len());
+                t_private = data;
+            }
+            Err(e) => {
+                // 🛑 THIS WILL CATCH THE SILENT CRASH
+                println!("🦀 [Rust] FATAL PARSER ERROR: {:?}", e);
+                break; 
+            }
             Ok(MatroskaSpec::DefaultDuration(d)) => t_dur = d,
             Ok(MatroskaSpec::PixelWidth(w)) => t_width = w,
             Ok(MatroskaSpec::PixelHeight(h)) => t_height = h,
@@ -211,6 +250,7 @@ pub extern "C" fn get_mkv_info_fast_json(ptr: *const u8, len: usize) -> *mut c_c
             _ => {}
         }
     }
+    println!("🦀 [Rust] Loop finished. Packaging JSON...");
 
     if t_num > 0 {
         let final_codec = get_codec_string(&t_codec, &t_private);
@@ -237,7 +277,9 @@ pub extern "C" fn get_mkv_info_fast_json(ptr: *const u8, len: usize) -> *mut c_c
     };
 
     let json_string = serde_json::to_string(&header).unwrap_or_else(|_| "{}".to_string());
-    let c_str = CString::new(json_string).unwrap();
+
+    let safe_json = json_string.replace('\0', "");
+    let c_str = CString::new(safe_json).unwrap_or_else(|_| CString::new("{}").unwrap());
     c_str.into_raw()
 }
 
@@ -274,6 +316,10 @@ pub extern "C" fn parse_cues_json(ptr: *const u8, len: usize) -> *mut std::os::r
     let mut current_time = 0.0;
 
     for element in iterator {
+        if let Ok(MatroskaSpec::Cluster(_)) = element {
+            break;
+        }
+
         match element {
             Ok(MatroskaSpec::CueTime(t)) => current_time = t as f64,
             Ok(MatroskaSpec::CueClusterPosition(pos)) => {
@@ -288,7 +334,10 @@ pub extern "C" fn parse_cues_json(ptr: *const u8, len: usize) -> *mut std::os::r
     }
 
     let json_string = serde_json::to_string(&cue_points).unwrap_or_else(|_| "[]".to_string());
-    let c_str = std::ffi::CString::new(json_string).unwrap();
+
+    let safe_json = json_string.replace('\0', "");
+    let c_str = CString::new(safe_json).unwrap_or_else(|_| CString::new("[]").unwrap());
+
     c_str.into_raw()
 }
 
@@ -309,6 +358,7 @@ pub struct Demuxer {
     buffer: Vec<u8>,
     video_track_id: u64,
     audio_track_id: u64,
+    pub subtitle_tracks: Vec<u64>,
     codec_id: String,
     pub audio_codec_id: String,
     pub needs_transcode: bool,
@@ -326,6 +376,7 @@ pub struct Demuxer {
     frame_duration: u64,
     staged_video_frames: Vec<Frame>,
     staged_audio_frames: Vec<Frame>,
+    pub staged_subtitles: Vec<SubtitleCue>,
     raw_audio_queue: Vec<Frame>, // Waiting room for AC3
     last_audio_dts: u64,
     last_segment_len: usize,
@@ -350,6 +401,7 @@ impl Demuxer {
             buffer: Vec::new(),
             video_track_id,
             audio_track_id,
+            subtitle_tracks: Vec::new(),
             codec_id,
             audio_codec_id: String::new(),
             needs_transcode: true,
@@ -367,6 +419,7 @@ impl Demuxer {
             frame_duration: 3753,
             staged_video_frames: Vec::new(),
             staged_audio_frames: Vec::new(),
+            staged_subtitles: Vec::new(),
             raw_audio_queue: Vec::new(),
             last_audio_dts: 0,
             last_segment_len: 0,
@@ -382,6 +435,7 @@ impl Demuxer {
         self.buffer.clear();
         self.staged_video_frames.clear();
         self.staged_audio_frames.clear();
+        self.staged_subtitles.clear();
         self.raw_audio_queue.clear();
 
         self.base_decode_time = 0;
@@ -446,6 +500,10 @@ impl Demuxer {
             }
         }
 
+        if t_num == self.video_track_id && t_dur_ns > 0 {
+            self.frame_duration = (t_dur_ns * 90000) / 1_000_000_000;
+        }
+
         // Start the C decoder
         if self.audio_track_id > 0 && self.needs_transcode {
             let private_ptr = if self.audio_private.is_empty() {
@@ -460,7 +518,7 @@ impl Demuxer {
                 "A_AC3" => 86019,
                 "A_EAC3" => 86057,
                 "A_TRUEHD" => 86060,
-                "A_DTS" => 86020,  // Added DTS
+                "A_DTS" => 86020,
                 "A_FLAC" => 86028,
                 "A_OPUS" => 86076,
                 _ => 0,
@@ -472,8 +530,11 @@ impl Demuxer {
                 self.audio_channels
             };
 
-            if target_channels > 6 { target_channels = 6; } 
-            else if target_channels == 7 { target_channels = 6; }
+            if target_channels > 6 {
+                target_channels = 6;
+            } else if target_channels == 7 {
+                target_channels = 6;
+            }
 
             unsafe {
                 init_audio(
@@ -490,7 +551,21 @@ impl Demuxer {
         }
 
         if self.codec_private.is_empty() {
-            return Err("No Video CodecPrivate found".into());
+            if self.codec_id == "V_MPEG4/ISO/AVC" {
+                // SYNTHESIZE FALLBACK: Build a generic H.264 profile
+                // to appease the browser's MP4 strictness
+                self.codec_private = vec![
+                    0x01, // Version 1
+                    0x42, // Profile (Baseline as safe fallback)
+                    0x00, // Profile compatibility
+                    0x1E, // Level (3.0)
+                    0xFF, // 6 reserved bits + 2 bits NAL size length (11111111)
+                    0xE0, // 3 reserved bits + 5 bits number of SPS (11100000 -> 0 SPS)
+                    0x00, // Number of PPS (0 PPS)
+                ];
+            } else {
+                return Err("No Video CodecPrivate found".into());
+            }
         }
         if self.codec_id == "V_MPEG4/ISO/AVC"
             && self.codec_private.len() > 3
@@ -862,6 +937,10 @@ impl Demuxer {
             let iterator = WebmIterator::new(&self.buffer[0..actual_limit], &[]);
             let mut safety = 0;
 
+            let mut pending_sub_track = 0;
+            let mut pending_sub_start = 0;
+            let mut pending_sub_data: Vec<u8> = Vec::new();
+
             for element in iterator {
                 safety += 1;
                 if safety > 5_000_000 {
@@ -872,9 +951,11 @@ impl Demuxer {
                     Ok(MatroskaSpec::Timestamp(tc)) => self.current_cluster_time = tc,
                     Ok(MatroskaSpec::SimpleBlock(block_data)) => {
                         let (track_id, header_len) = read_vint(&block_data);
+
                         if block_data.len() > header_len + 3 {
                             let offset = header_len + 3;
                             let size = (block_data.len() - offset) as u32;
+
                             if size > 0 {
                                 let t_bytes = [block_data[header_len], block_data[header_len + 1]];
                                 let rel_time = i16::from_be_bytes(t_bytes);
@@ -969,6 +1050,46 @@ impl Demuxer {
                                     }
                                 }
                             }
+                        }
+                    }
+                    Ok(MatroskaSpec::Block(block_data)) => {
+                        let (track_id, header_len) = read_vint(&block_data);
+
+                        if self.subtitle_tracks.contains(&track_id) {
+                            if block_data.len() > header_len + 3 {
+                                let offset = header_len + 3;
+                                let t_bytes = [block_data[header_len], block_data[header_len + 1]];
+                                let rel_time = i16::from_be_bytes(t_bytes);
+
+                                let mut abs_pts_ms_i64 =
+                                    self.current_cluster_time as i64 + rel_time as i64;
+                                if abs_pts_ms_i64 < 0 {
+                                    abs_pts_ms_i64 = 0;
+                                }
+
+                                // Save the text payload and time to our holding area
+                                pending_sub_track = track_id;
+                                pending_sub_start = abs_pts_ms_i64 as u64;
+                                pending_sub_data = block_data[offset..].to_vec();
+                            }
+                        }
+                    }
+                    Ok(MatroskaSpec::BlockDuration(dur)) => {
+                        // If we just found the duration for the text we're holding, push it to the queue!
+                        if pending_sub_track > 0 && !pending_sub_data.is_empty() {
+                            let text_str = String::from_utf8_lossy(&pending_sub_data).to_string();
+
+                            // 2. Push it into our new queue
+                            self.staged_subtitles.push(SubtitleCue {
+                                track_id: pending_sub_track,
+                                start_ms: pending_sub_start,
+                                duration_ms: dur,
+                                text: text_str,
+                            });
+
+                            // 3. Reset the trackers
+                            pending_sub_track = 0;
+                            pending_sub_data.clear();
                         }
                     }
                     _ => {}
@@ -1205,6 +1326,51 @@ pub extern "C" fn demuxer_get_mp4_segment(ptr: *mut Demuxer) -> u32 {
     std::mem::forget(boxed_slice);
 
     segment_ptr as u32
+}
+
+#[no_mangle]
+pub extern "C" fn demuxer_clear_subtitle_tracks(ptr: *mut Demuxer) {
+    if ptr.is_null() {
+        return;
+    }
+    let demuxer = unsafe { &mut *ptr };
+    demuxer.subtitle_tracks.clear();
+}
+
+#[no_mangle]
+pub extern "C" fn demuxer_add_subtitle_track(ptr: *mut Demuxer, track_id: u64) {
+    if ptr.is_null() {
+        return;
+    }
+    let demuxer = unsafe { &mut *ptr };
+    if !demuxer.subtitle_tracks.contains(&track_id) {
+        demuxer.subtitle_tracks.push(track_id);
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn demuxer_get_subtitle_count(ptr: *mut Demuxer) -> u32 {
+    if ptr.is_null() {
+        return 0;
+    }
+    let demuxer = unsafe { &mut *ptr };
+    demuxer.staged_subtitles.len() as u32
+}
+
+#[no_mangle]
+pub extern "C" fn demuxer_pull_subtitles_json(ptr: *mut Demuxer) -> *mut c_char {
+    let demuxer = unsafe { &mut *ptr };
+
+    // 1. Convert the queue to a JSON string
+    let json_string =
+        serde_json::to_string(&demuxer.staged_subtitles).unwrap_or_else(|_| "[]".to_string());
+
+    // 2. Clear the queue so we don't send the same subtitles twice!
+    demuxer.staged_subtitles.clear();
+
+    // 3. Pass it safely to C/WebAssembly memory
+    let c_str = std::ffi::CString::new(json_string).unwrap();
+    c_str.into_raw()
 }
 
 #[no_mangle]

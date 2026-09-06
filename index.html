@@ -48,6 +48,7 @@
             background: #007bff;
             color: white;
             border: none;
+            margin-top: 12px;
             padding: 12px 24px;
             font-size: 1rem;
             border-radius: 6px;
@@ -141,13 +142,22 @@
 
         <div id="trackControls"
             style="display: none; margin-top: 1rem; background: #2a2a2a; padding: 10px; border-radius: 6px; text-align: left;">
-            <label for="audioSelect" style="font-weight: bold; margin-right: 10px;">🎧 Audio Track:</label>
+            <label id="audioSelect" style="font-weight: bold; margin-right: 10px;">🎧 Audio Track:</label>
             <select id="audioTrackSelect"
                 style="background: #1e1e1e; color: white; border: 1px solid #444; padding: 5px 10px; border-radius: 4px; cursor: pointer;">
             </select>
+
+            <label id="subtitleSelect" style="font-weight: bold; margin-right: 10px;">Subtitles:</label>
+            <select id="subtitleTrackSelect"
+                style="background: #1e1e1e; color: white; border: 1px solid #444; padding: 5px 10px; border-radius: 4px; cursor: pointer;">
+            </select>
+
+            <button id="stop-engine-btn">Stop Player</button>
         </div>
 
-        <video id="videoPlayer" playsinline controls></video>
+        <div id="videoContainer">
+            <video id="videoPlayer" playsinline controls></video>
+        </div>
 
         <a id="downloadBtn" href="#">⬇️ Save MP4 to Device</a>
     </div>
@@ -155,14 +165,11 @@
     <script type="module">
         import { MKVPlayer } from './mkv_lib.js';
 
-        const videoElement = document.getElementById('videoPlayer');
-        const player = new MKVPlayer(videoElement);
+        let player = new MKVPlayer(document.getElementById('videoPlayer'));
 
-        // Boot Button
         document.getElementById('startBtn').addEventListener('click', async () => {
             const fileInput = document.getElementById('localFileInput').files[0];
             const urlInput = document.getElementById('urlInput').value;
-
             const targetSource = fileInput ? fileInput : urlInput;
 
             if (!targetSource) {
@@ -170,29 +177,62 @@
                 return;
             }
 
+            await player.destroy();
+
+            const container = document.getElementById('videoContainer');
+            container.replaceChildren();
+
+            const newVideo = document.createElement('video');
+            newVideo.id = 'videoPlayer';
+            newVideo.playsInline = true;
+            newVideo.controls = true;
+
+            container.appendChild(newVideo);
+
+            player = new MKVPlayer(newVideo);
             await player.load(targetSource);
 
-            videoElement.style.display = 'block';
+            newVideo.style.display = 'block';
             document.getElementById('trackControls').style.display = 'block';
             document.getElementById('downloadBtn').style.display = 'block';
 
             player.play();
 
-            // Populate your Audio UI
-            const tracks = player.getAudioTracks();
-            const select = document.getElementById('audioTrackSelect');
-            select.innerHTML = '';
-            tracks.forEach(t => {
+            // Audio UI
+            const audiotracks = player.getAudioTracks();
+            const audioselect = document.getElementById('audioTrackSelect');
+            audioselect.innerHTML = '';
+            audiotracks.forEach(t => {
                 const opt = document.createElement('option');
                 opt.value = t.track_number;
                 opt.innerText = `Track ${t.track_number}: ${t.codec_id} (${t.language})`;
-                select.appendChild(opt);
+                audioselect.appendChild(opt);
+            });
+
+            // Subtitle UI
+            const subtracks = player.getSubtitleTracks();
+            const subselect = document.getElementById('subtitleTrackSelect');
+            subselect.innerHTML = '';
+            subtracks.forEach(t => {
+                const opt = document.createElement('option');
+                opt.value = t.track_number;
+                opt.innerText = `Track ${t.track_number}: ${t.codec_id} (${t.language})`;
+                subselect.appendChild(opt);
             });
         });
 
         // Audio Dropdown
         document.getElementById('audioTrackSelect').addEventListener('change', (e) => {
             player.setAudioTrack(e.target.value);
+        });
+
+        document.getElementById('subtitleTrackSelect').addEventListener('change', (e) => {
+            player.setSubtitleTrack(e.target.value);
+        });
+
+        // Reset engine
+        document.getElementById('stop-engine-btn').addEventListener('click', async () => {
+            await player.destroy();
         });
 
         downloadBtn.addEventListener('click', () => {
