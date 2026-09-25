@@ -32,6 +32,7 @@ impl Drop for Demuxer {
 pub struct MkvTrackInfo {
     pub track_number: u64,
     pub track_type: String,
+    pub name: String,
     pub codec_id: String,
     pub default_duration: u64,
     pub codec_string: String,
@@ -114,13 +115,13 @@ pub extern "C" fn get_mkv_info_fast_json(ptr: *const u8, len: usize) -> *mut c_c
 
     let mut t_num = 0;
     let mut t_type = String::new();
+    let mut t_name = String::new();
     let mut t_codec = String::new();
     let mut t_dur = 0;
     let mut t_width = 0;
     let mut t_height = 0;
     let mut t_private = Vec::new();
     let mut t_lang = String::from("eng");
-
     let mut t_sample_rate = 48000.0;
     let mut t_channels = 2;
 
@@ -183,6 +184,7 @@ pub extern "C" fn get_mkv_info_fast_json(ptr: *const u8, len: usize) -> *mut c_c
                     cues_pos = Some(pos);
                 }
             }
+            Ok(MatroskaSpec::Name(name)) => t_name = name,
             Ok(MatroskaSpec::TrackEntry(_)) => {
                 //println!("🦀 [Rust] Saving Track: {} ({})", t_num, t_codec);
                 if t_num > 0 {
@@ -190,6 +192,7 @@ pub extern "C" fn get_mkv_info_fast_json(ptr: *const u8, len: usize) -> *mut c_c
                     tracks.push(MkvTrackInfo {
                         track_number: t_num,
                         track_type: t_type.clone(),
+                        name: t_name.clone(),
                         codec_id: t_codec.clone(),
                         default_duration: t_dur,
                         codec_string: final_codec,
@@ -203,6 +206,7 @@ pub extern "C" fn get_mkv_info_fast_json(ptr: *const u8, len: usize) -> *mut c_c
                 }
                 t_num = 0;
                 t_type = "unknown".into();
+                t_name = String::new();
                 t_codec = "unknown".into();
                 t_dur = 0;
                 t_width = 0;
@@ -239,7 +243,7 @@ pub extern "C" fn get_mkv_info_fast_json(ptr: *const u8, len: usize) -> *mut c_c
             Err(e) => {
                 // 🛑 THIS WILL CATCH THE SILENT CRASH
                 println!("🦀 [Rust] FATAL PARSER ERROR: {:?}", e);
-                break; 
+                break;
             }
             Ok(MatroskaSpec::DefaultDuration(d)) => t_dur = d,
             Ok(MatroskaSpec::PixelWidth(w)) => t_width = w,
@@ -257,6 +261,7 @@ pub extern "C" fn get_mkv_info_fast_json(ptr: *const u8, len: usize) -> *mut c_c
         tracks.push(MkvTrackInfo {
             track_number: t_num,
             track_type: t_type,
+            name: t_name,
             codec_id: t_codec,
             default_duration: t_dur,
             codec_string: final_codec,
