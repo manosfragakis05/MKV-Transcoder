@@ -875,25 +875,23 @@ class CoreEngine {
                                 const pcmPtr = wasm._get_audio_ptr();
                                 const dtsBigInt = wasm._demuxer_get_last_audio_dts(this.demuxer.ptr);
 
-                                let planarData = [];
+                                // 1. Allocate the final array ONCE
+                                const totalSamples = samples * numChannels;
+                                const combinedFloats = new Float32Array(totalSamples);
+                                const wasmMem = getWasmMemory();
 
-                                // 2. Dynamically scoop the exact number of channels in the standard SMPTE order
+                                // 2. Map directly from Wasm to the final array
                                 for (let ch = 0; ch < numChannels; ch++) {
                                     const planeOffset = pcmPtr + (ch * BYTES_PER_PLANE);
-                                    const rawBytes = new Uint8Array(getWasmMemory(), planeOffset, samples * 4).slice();
-                                    planarData.push(new Float32Array(rawBytes.buffer));
+
+                                    // Create a lightweight view, NOT a copy (.slice() removed)
+                                    const planeView = new Float32Array(wasmMem, planeOffset, samples);
+
+                                    // Write straight into the WebCodecs array at the correct offset
+                                    combinedFloats.set(planeView, ch * samples);
                                 }
 
-                                // 3. Flatten the multi-dimensional planes into one contiguous array for WebCodecs
-                                const totalLength = planarData.reduce((acc, arr) => acc + arr.length, 0);
-                                const combinedFloats = new Float32Array(totalLength);
-                                let offset = 0;
-                                for (let plane of planarData) {
-                                    combinedFloats.set(plane, offset);
-                                    offset += plane.length;
-                                }
-
-                                // 4. Build the AudioData object dynamically
+                                // 3. Build the AudioData object
                                 const audioData = new AudioData({
                                     format: 'f32-planar',
                                     sampleRate: sampleRate,

@@ -1,4 +1,5 @@
 use serde::Serialize;
+use std::collections::VecDeque;
 use std::ffi::CStr;
 use std::ffi::CString;
 use std::os::raw::c_char;
@@ -382,7 +383,7 @@ pub struct Demuxer {
     staged_video_frames: Vec<Frame>,
     staged_audio_frames: Vec<Frame>,
     pub staged_subtitles: Vec<SubtitleCue>,
-    raw_audio_queue: Vec<Frame>, // Waiting room for AC3
+    raw_audio_queue: VecDeque<Frame>, // Waiting room for AC3
     last_audio_dts: u64,
     last_segment_len: usize,
     current_cluster_time: u64,
@@ -425,7 +426,7 @@ impl Demuxer {
             staged_video_frames: Vec::new(),
             staged_audio_frames: Vec::new(),
             staged_subtitles: Vec::new(),
-            raw_audio_queue: Vec::new(),
+            raw_audio_queue: VecDeque::new(),
             last_audio_dts: 0,
             last_segment_len: 0,
             current_cluster_time: 0,
@@ -1036,7 +1037,7 @@ impl Demuxer {
 
                                         // THE TRAFFIC COP
                                         if self.needs_transcode {
-                                            self.raw_audio_queue.push(Frame {
+                                            self.raw_audio_queue.push_back(Frame {
                                                 size: frame_data.len() as u32,
                                                 data: frame_data,
                                                 is_keyframe: true,
@@ -1599,7 +1600,7 @@ pub extern "C" fn demuxer_decode_next_audio_frame(ptr: *mut Demuxer) -> i32 {
         return 0;
     }
 
-    let frame = demuxer.raw_audio_queue.remove(0);
+    let frame = demuxer.raw_audio_queue.pop_front().unwrap();
 
     // Save the exact timestamp so JS can tag the AAC frame
     demuxer.last_audio_dts = frame.dts;
