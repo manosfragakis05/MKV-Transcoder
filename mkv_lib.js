@@ -358,6 +358,7 @@ class Demuxer {
     destroy() { wasm._demuxer_destroy(this.ptr); }
 }
 
+//#region Core Engine
 class CoreEngine {
     constructor() {
         this.video = null;
@@ -706,6 +707,35 @@ class CoreEngine {
         this.mediaSource.addEventListener('sourceopen', () => this._onSourceOpen());
     }
 
+    _getOptimalChunkBoundary(startOffset, bufferedAheadSeconds) {
+        // 1. If the user is saving to disk, sprint at maximum speed
+        if (this.isRecording) {
+            let targetEnd = startOffset + (30 * 1024 * 1024);
+            return this._snapToNearestCue(startOffset, targetEnd);
+        }
+
+        // 2. Playback mode: Smoother, smaller bursts
+        let targetSize = 2 * 1024 * 1024; // Startup/Seek: 2MB for fast response
+        if (bufferedAheadSeconds > 3) targetSize = 6 * 1024 * 1024;  // Normal: 6MB
+        if (bufferedAheadSeconds > 10) targetSize = 9 * 1024 * 1024; // Coasting: 9MB cap
+
+        let targetEnd = startOffset + targetSize;
+        return this._snapToNearestCue(startOffset, targetEnd);
+    }
+
+    _snapToNearestCue(startOffset, targetEnd) {
+        if (!this.cueMap || this.cueMap.length === 0) return targetEnd;
+
+        const segmentPayloadStart = this.firstClusterOffset - Number(this.cueMap[0].offset);
+        for (let i = 0; i < this.cueMap.length; i++) {
+            const cueAbsoluteOffset = segmentPayloadStart + Number(this.cueMap[i].offset);
+            if (cueAbsoluteOffset >= targetEnd) {
+                return cueAbsoluteOffset;
+            }
+        }
+        return this.sourceInput.size;
+    }
+
     async _configureAudioPipeline(videoTrack, audioTrack) {
         // 1. If no audio track exists, shut the pipeline down.
         if (!audioTrack) {
@@ -810,22 +840,20 @@ class CoreEngine {
                 // THE NEW DYNAMIC RAM LIMITER
                 let limit = this.video ? (bufferedEnd - this.video.currentTime) : bufferedEnd;
 
-                const durationSeconds = Math.max(this.mkvHeader.duration, 1);
-                const bytesPerSecond = this.sourceInput.size / durationSeconds;
-
-                // 2. Convert the forward buffer time into Megabytes
-                let forwardBufferMB = (limit * bytesPerSecond) / (1024 * 1024);
-
-                // 3. Stop fetching if we have parked more than 50MB in the browser's RAM
-                if (forwardBufferMB > 50 && !this.isRecording) {
+                // Stop fetching if we have parked more than 30 seconds of video in RAM
+                if (limit > 30 && !this.isRecording) {
                     break;
                 }
+
+                // Calculate the exact cluster boundary for this fetch
+                const targetEndOffset = this._getOptimalChunkBoundary(this.currentOffset, limit);
 
                 this.abortController = new AbortController();
                 try {
                     let bytesProcessed = 0;
 
-                    for await (const chunkData of this.sourceInput.stream(this.currentOffset, this.currentOffset + this.chunkSize, this.abortController.signal)) {
+                    // Use targetEndOffset instead of this.currentOffset + this.chunkSize
+                    for await (const chunkData of this.sourceInput.stream(this.currentOffset, targetEndOffset, this.abortController.signal)) {
                         if (myStreamId !== this.currentStreamId) break;
 
                         const isFinal = (this.currentOffset + bytesProcessed + chunkData.length) >= this.sourceInput.size;
@@ -1294,6 +1322,7 @@ class CoreEngine {
         this.downloadBuffer = [];   // declared in the constructor but never read elsewhere — worth checking if it's dead code
     }
 }
+//#endregion
 
 //#region EXPORT OBJECT
 const streamDictionary = new Map();
