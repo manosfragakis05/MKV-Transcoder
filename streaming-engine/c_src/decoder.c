@@ -7,7 +7,19 @@
 #include <libavutil/channel_layout.h>
 #include <libavutil/mem.h>
 #include <libavutil/error.h>
-#include <emscripten.h>
+#if defined(__has_include)
+# if __has_include(<emscripten.h>)
+#  include <emscripten.h>
+# else
+/* Provide a no-op fallback so the code can be parsed outside Emscripten. */
+#  define EMSCRIPTEN_KEEPALIVE
+# endif
+#elif defined(__EMSCRIPTEN__)
+# include <emscripten.h>
+#else
+/* Provide a no-op fallback so the code can be parsed outside Emscripten. */
+# define EMSCRIPTEN_KEEPALIVE
+#endif
 
 /* Keep the explicitly linked decoders used by the existing FFmpeg build. */
 extern const AVCodec ff_ac3_decoder;

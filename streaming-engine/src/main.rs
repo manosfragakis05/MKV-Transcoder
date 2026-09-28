@@ -3,7 +3,7 @@ use std::collections::VecDeque;
 use std::ffi::CStr;
 use std::ffi::CString;
 use std::os::raw::c_char;
-use webm_iterable::matroska_spec::MatroskaSpec;
+use webm_iterable::matroska_spec::{Master, MatroskaSpec};
 use webm_iterable::WebmIterator;
 
 extern "C" {
@@ -359,6 +359,14 @@ struct Frame {
     size: u32,
     dts: u64,
     ctts: i32,
+}
+
+#[derive(Default)]
+struct PendingBlockGroup {
+    block: Option<Vec<u8>>,
+    duration: Option<u64>,
+    has_reference: bool,
+    discard_padding: Option<i64>,
 }
 
 struct MfraEntry {
@@ -903,6 +911,80 @@ impl Demuxer {
         Ok(mp4)
     }
 
+    fn stage_media_block(&mut self, block_data: &[u8], is_keyframe: bool) {
+        let (track_id, header_len) = read_vint(block_data);
+        if block_data.len() <= header_len + 3 {
+            return;
+        }
+
+        let offset = header_len + 3;
+        let size = (block_data.len() - offset) as u32;
+        let rel_time = i16::from_be_bytes([block_data[header_len], block_data[header_len + 1]]);
+        let abs_pts_ms_i64 = (self.current_cluster_time as i64 + rel_time as i64).max(0);
+        let abs_pts_ms =
+            ((abs_pts_ms_i64 as u128 * self.timestamp_scale as u128) / 1_000_000) as u64;
+
+        if track_id == self.video_track_id {
+            let pts = abs_pts_ms * 90;
+            if self.base_decode_time > 0 {
+                let gap = pts as i64 - self.base_decode_time as i64;
+                if gap > 45000 {
+                    self.base_decode_time = pts - self.frame_duration;
+                }
+            } else {
+                self.base_decode_time = pts;
+            }
+
+            let dts = self.base_decode_time;
+            self.base_decode_time += self.frame_duration;
+            let ctts = (pts as i64 - dts as i64) as i32;
+            self.staged_video_frames.push(Frame {
+                size,
+                data: block_data[offset..].to_vec(),
+                is_keyframe,
+                dts,
+                ctts,
+            });
+        } else if track_id == self.audio_track_id {
+            let frames = parse_lacing(block_data, header_len);
+            for frame_data in frames {
+                let expected_ms = if self.audio_sample_rate > 0 {
+                    (self.audio_base_decode_time * 1000) / self.audio_sample_rate as u64
+                } else {
+                    0
+                };
+                let gap = abs_pts_ms as i64 - expected_ms as i64;
+                if self.audio_base_decode_time == 0 || gap > 500 || gap < -500 {
+                    self.audio_base_decode_time =
+                        (abs_pts_ms * self.audio_sample_rate as u64) / 1000;
+                }
+                let dts = self.audio_base_decode_time;
+                let samples_per_frame = match self.audio_codec_id.as_str() {
+                    "A_AC3" | "A_EAC3" => 1536,
+                    "A_OPUS" => 960,
+                    "A_DTS" => 512,
+                    "A_TRUEHD" => 40,
+                    "A_FLAC" => 4096,
+                    _ => 1024,
+                };
+                self.audio_base_decode_time += samples_per_frame;
+
+                let frame = Frame {
+                    size: frame_data.len() as u32,
+                    data: frame_data,
+                    is_keyframe: true,
+                    dts,
+                    ctts: 0,
+                };
+                if self.needs_transcode {
+                    self.raw_audio_queue.push_back(frame);
+                } else {
+                    self.staged_audio_frames.push(frame);
+                }
+            }
+        }
+    }
+
     pub fn parse_chunk(&mut self, chunk: &[u8], is_final: bool) -> usize {
         if !self.initialized {
             return 0;
@@ -955,12 +1037,11 @@ impl Demuxer {
                            else if found_cluster { last_valid_idx } else { 0 };
 
         if actual_limit > 0 {
-            let iterator = WebmIterator::new(&self.buffer[0..actual_limit], &[]);
+            let parse_buffer = std::mem::take(&mut self.buffer);
+            let iterator = WebmIterator::new(&parse_buffer[0..actual_limit], &[]);
             let mut safety = 0;
 
-            let mut pending_sub_track = 0;
-            let mut pending_sub_start = 0;
-            let mut pending_sub_data: Vec<u8> = Vec::new();
+            let mut pending_group: Option<PendingBlockGroup> = None;
 
             for element in iterator {
                 safety += 1;
@@ -971,151 +1052,78 @@ impl Demuxer {
                 match element {
                     Ok(MatroskaSpec::Timestamp(tc)) => self.current_cluster_time = tc,
                     Ok(MatroskaSpec::SimpleBlock(block_data)) => {
-                        let (track_id, header_len) = read_vint(&block_data);
-
+                        let (_, header_len) = read_vint(&block_data);
                         if block_data.len() > header_len + 3 {
-                            let offset = header_len + 3;
-                            let size = (block_data.len() - offset) as u32;
-
-                            if size > 0 {
-                                let t_bytes = [block_data[header_len], block_data[header_len + 1]];
-                                let rel_time = i16::from_be_bytes(t_bytes);
-
-                                let mut abs_pts_ms_i64 =
-                                    self.current_cluster_time as i64 + rel_time as i64;
-                                if abs_pts_ms_i64 < 0 {
-                                    abs_pts_ms_i64 = 0;
-                                }
-                                let abs_pts_ms = ((abs_pts_ms_i64 as u128 * self.timestamp_scale as u128) / 1_000_000) as u64;
-
-                                if track_id == self.video_track_id {
-                                    let is_keyframe = (block_data[header_len + 2] & 0x80) == 0x80;
-                                    let pts = abs_pts_ms * 90;
-
-                                    if self.base_decode_time > 0 {
-                                        let gap = pts as i64 - self.base_decode_time as i64;
-                                        if gap > 45000 {
-                                            self.base_decode_time = pts - self.frame_duration;
-                                        }
-                                    } else {
-                                        self.base_decode_time = pts;
-                                    }
-
-                                    let dts = self.base_decode_time;
-                                    self.base_decode_time += self.frame_duration;
-                                    let ctts = (pts as i64 - dts as i64) as i32;
-
-                                    self.staged_video_frames.push(Frame {
-                                        size,
-                                        data: block_data[offset..].to_vec(),
-                                        is_keyframe,
-                                        dts,
-                                        ctts,
-                                    });
-                                } else if track_id == self.audio_track_id {
-                                    let frames = parse_lacing(&block_data, header_len);
-
-                                    for frame_data in frames {
-                                        // THE PACEMAKER
-                                        let expected_ms = if self.audio_sample_rate > 0 {
-                                            (self.audio_base_decode_time * 1000)
-                                                / self.audio_sample_rate as u64
-                                        } else {
-                                            0
-                                        };
-
-                                        let gap = (abs_pts_ms as i64) - (expected_ms as i64);
-
-                                        if self.audio_base_decode_time == 0
-                                            || gap > 500
-                                            || gap < -500
-                                        {
-                                            self.audio_base_decode_time =
-                                                (abs_pts_ms * self.audio_sample_rate as u64) / 1000;
-                                        }
-
-                                        // Lock in the exact timestamp for this specific frame
-                                        let dts = self.audio_base_decode_time;
-
-                                        // THE AUDIO TIMELINE MAP
-                                        let samples_per_frame = match self.audio_codec_id.as_str() {
-                                            "A_AC3" | "A_EAC3" => 1536, // Dolby Digital
-                                            "A_OPUS" => 960,            // Opus
-                                            "A_DTS" => 512,             // DTS Core
-                                            "A_TRUEHD" => 40,           // TrueHD
-                                            "A_FLAC" => 4096,           // FLAC
-                                            _ => 1024,                  // AAC & Fallback
-                                        };
-
-                                        // Advance the continuous clock for the NEXT frame
-                                        self.audio_base_decode_time += samples_per_frame;
-
-                                        // THE TRAFFIC COP
-                                        if self.needs_transcode {
-                                            self.raw_audio_queue.push_back(Frame {
-                                                size: frame_data.len() as u32,
-                                                data: frame_data,
-                                                is_keyframe: true,
-                                                dts: dts,
-                                                ctts: 0,
-                                            });
-                                        } else {
-                                            self.staged_audio_frames.push(Frame {
-                                                size: frame_data.len() as u32,
-                                                data: frame_data,
-                                                is_keyframe: true,
-                                                dts: dts,
-                                                ctts: 0,
-                                            });
-                                        }
-                                    }
-                                }
-                            }
+                            let is_keyframe = block_data[header_len + 2] & 0x80 != 0;
+                            self.stage_media_block(&block_data, is_keyframe);
                         }
                     }
+                    Ok(MatroskaSpec::BlockGroup(Master::Start)) => {
+                        pending_group = Some(PendingBlockGroup::default());
+                    }
                     Ok(MatroskaSpec::Block(block_data)) => {
-                        let (track_id, header_len) = read_vint(&block_data);
-
-                        if self.subtitle_tracks.contains(&track_id) {
-                            if block_data.len() > header_len + 3 {
-                                let offset = header_len + 3;
-                                let t_bytes = [block_data[header_len], block_data[header_len + 1]];
-                                let rel_time = i16::from_be_bytes(t_bytes);
-
-                                let mut abs_pts_ms_i64 =
-                                    self.current_cluster_time as i64 + rel_time as i64;
-                                if abs_pts_ms_i64 < 0 {
-                                    abs_pts_ms_i64 = 0;
-                                }
-
-                                // Save the text payload and time to our holding area
-                                pending_sub_track = track_id;
-                                pending_sub_start = ((abs_pts_ms_i64 as u128 * self.timestamp_scale as u128) / 1_000_000) as u64;
-                                pending_sub_data = block_data[offset..].to_vec();
-                            }
+                        if let Some(group) = pending_group.as_mut() {
+                            group.block = Some(block_data);
                         }
                     }
                     Ok(MatroskaSpec::BlockDuration(dur)) => {
-                        // If we just found the duration for the text we're holding, push it to the queue!
-                        if pending_sub_track > 0 && !pending_sub_data.is_empty() {
-                            let text_str = String::from_utf8_lossy(&pending_sub_data).to_string();
-
-                            // 2. Push it into our new queue
-                            self.staged_subtitles.push(SubtitleCue {
-                                track_id: pending_sub_track,
-                                start_ms: pending_sub_start,
-                                duration_ms: ((dur as u128 * self.timestamp_scale as u128) / 1_000_000) as u64,
-                                text: text_str,
-                            });
-
-                            // 3. Reset the trackers
-                            pending_sub_track = 0;
-                            pending_sub_data.clear();
+                        if let Some(group) = pending_group.as_mut() {
+                            group.duration = Some(dur);
+                        }
+                    }
+                    Ok(MatroskaSpec::ReferenceBlock(_)) => {
+                        if let Some(group) = pending_group.as_mut() {
+                            group.has_reference = true;
+                        }
+                    }
+                    Ok(MatroskaSpec::DiscardPadding(padding)) => {
+                        if let Some(group) = pending_group.as_mut() {
+                            group.discard_padding = Some(padding);
+                        }
+                    }
+                    Ok(MatroskaSpec::BlockGroup(Master::End)) => {
+                        if let Some(group) = pending_group.take() {
+                            // Padding applies to decoded samples; Frame currently stores packets.
+                            let _discard_padding = group.discard_padding;
+                            if let Some(block_data) = group.block {
+                                let (track_id, header_len) = read_vint(&block_data);
+                                if block_data.len() > header_len + 3 {
+                                    if self.subtitle_tracks.contains(&track_id) {
+                                        if let Some(duration) = group.duration {
+                                            let rel_time = i16::from_be_bytes([
+                                                block_data[header_len],
+                                                block_data[header_len + 1],
+                                            ]);
+                                            let pts = (self.current_cluster_time as i64
+                                                + rel_time as i64)
+                                                .max(0);
+                                            self.staged_subtitles.push(SubtitleCue {
+                                                track_id,
+                                                start_ms: ((pts as u128
+                                                    * self.timestamp_scale as u128)
+                                                    / 1_000_000)
+                                                    as u64,
+                                                duration_ms: ((duration as u128
+                                                    * self.timestamp_scale as u128)
+                                                    / 1_000_000)
+                                                    as u64,
+                                                text: String::from_utf8_lossy(
+                                                    &block_data[header_len + 3..],
+                                                )
+                                                .into_owned(),
+                                            });
+                                        }
+                                    } else {
+                                        self.stage_media_block(&block_data, !group.has_reference);
+                                    }
+                                }
+                            }
                         }
                     }
                     _ => {}
                 }
             }
+            self.buffer = parse_buffer;
         }
 
         if actual_limit > 0 {
@@ -1607,6 +1615,67 @@ fn parse_lacing(block_data: &[u8], header_len: usize) -> Vec<Vec<u8>> {
         }
     }
     frames
+}
+
+#[cfg(test)]
+mod block_group_tests {
+    use super::*;
+
+    fn element(id: u8, payload: &[u8]) -> Vec<u8> {
+        assert!(payload.len() < 127);
+        let mut bytes = vec![id, 0x80 | payload.len() as u8];
+        bytes.extend_from_slice(payload);
+        bytes
+    }
+
+    fn block(track: u8, flags: u8, payload: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![0x80 | track, 0, 0, flags];
+        bytes.extend_from_slice(payload);
+        element(0xA1, &bytes)
+    }
+
+    #[test]
+    fn grouped_blocks_use_group_metadata_and_simple_blocks_keep_their_flag() {
+        let mut cluster = element(0xE7, &[10]);
+
+        let mut dependent = block(1, 0x80, &[1, 2]);
+        dependent.extend(element(0x9B, &[40]));
+        dependent.extend([0x75, 0xA2, 0x81, 0]); // DiscardPadding
+        dependent.extend(element(0xFB, &[0xFF])); // ReferenceBlock after Block
+        cluster.extend(element(0xA0, &dependent));
+
+        let independent = block(1, 0, &[3, 4]);
+        cluster.extend(element(0xA0, &independent));
+
+        let mut subtitle = element(0x9B, &[50]); // Duration before Block
+        subtitle.extend(block(3, 0, b"hello"));
+        cluster.extend(element(0xA0, &subtitle));
+
+        cluster.extend(element(0xA0, &block(2, 0, &[5, 6])));
+        cluster.extend(element(0xA3, &[0x81, 0, 0, 0x80, 7]));
+
+        assert!(cluster.len() < 127);
+        let mut bytes = vec![0x1F, 0x43, 0xB6, 0x75, 0x80 | cluster.len() as u8];
+        bytes.extend(cluster);
+
+        let mut demuxer = Demuxer::new(1, 2, 0, 0, 0.0, String::new());
+        demuxer.initialized = true;
+        demuxer.needs_transcode = false;
+        demuxer.subtitle_tracks.push(3);
+        assert_eq!(demuxer.parse_chunk(&bytes, true), 3);
+        assert_eq!(demuxer.staged_video_frames[0].data, [1, 2]);
+        assert!(!demuxer.staged_video_frames[0].is_keyframe);
+        assert_eq!(demuxer.staged_video_frames[1].data, [3, 4]);
+        assert!(demuxer.staged_video_frames[1].is_keyframe);
+        assert_eq!(demuxer.staged_video_frames[2].data, [7]);
+        assert!(demuxer.staged_video_frames[2].is_keyframe);
+        assert_eq!(demuxer.staged_audio_frames.len(), 1);
+        assert_eq!(demuxer.staged_audio_frames[0].data, [5, 6]);
+        assert_eq!(demuxer.staged_subtitles.len(), 1);
+        assert_eq!(demuxer.staged_subtitles[0].start_ms, 10);
+        assert_eq!(demuxer.staged_subtitles[0].duration_ms, 50);
+        assert_eq!(demuxer.staged_subtitles[0].text, "hello");
+    }
 }
 
 // WRAPPERS FOR C
