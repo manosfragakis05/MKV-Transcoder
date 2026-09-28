@@ -8,9 +8,10 @@ use webm_iterable::WebmIterator;
 
 extern "C" {
     fn init_audio(
-        codec_id: i32,
+        codec_name: *const c_char,
         sample_rate: i32,
         channels: i32,
+        source_channels: i32,
         extradata: *const u8,
         extradata_size: i32,
     ) -> i32;
@@ -18,6 +19,9 @@ extern "C" {
     fn decode_audio(data_ptr: *const u8, data_size: i32) -> i32;
 
     fn free_audio();
+    fn reset_audio();
+    fn flush_audio() -> i32;
+    fn audio_error_message(code: i32) -> *const c_char;
 }
 
 // Destoy the ffmpeg instance the exact millisecond a struct is destroyed
@@ -50,6 +54,7 @@ pub struct MkvHeader {
     pub duration: f64,
     pub tracks: Vec<MkvTrackInfo>,
     pub cues_position: Option<u64>,
+    pub timestamp_scale: u64,
 }
 
 #[derive(Serialize)]
@@ -280,6 +285,7 @@ pub extern "C" fn get_mkv_info_fast_json(ptr: *const u8, len: usize) -> *mut c_c
         duration: final_duration,
         tracks,
         cues_position: cues_pos,
+        timestamp_scale: timecode_scale,
     };
 
     let json_string = serde_json::to_string(&header).unwrap_or_else(|_| "{}".to_string());
@@ -362,6 +368,9 @@ struct MfraEntry {
 
 pub struct Demuxer {
     buffer: Vec<u8>,
+    cluster_scan_offset: usize,
+    timestamp_scale: u64,
+    decoded_audio_next_dts: Option<u64>,
     video_track_id: u64,
     audio_track_id: u64,
     pub subtitle_tracks: Vec<u64>,
@@ -386,6 +395,7 @@ pub struct Demuxer {
     raw_audio_queue: VecDeque<Frame>, // Waiting room for AC3
     last_audio_dts: u64,
     last_segment_len: usize,
+    last_error: Option<CString>,
     current_cluster_time: u64,
     needs_sync: bool,
 
@@ -405,6 +415,9 @@ impl Demuxer {
     ) -> Demuxer {
         Demuxer {
             buffer: Vec::new(),
+            cluster_scan_offset: 0,
+            timestamp_scale: 1_000_000,
+            decoded_audio_next_dts: None,
             video_track_id,
             audio_track_id,
             subtitle_tracks: Vec::new(),
@@ -429,6 +442,7 @@ impl Demuxer {
             raw_audio_queue: VecDeque::new(),
             last_audio_dts: 0,
             last_segment_len: 0,
+            last_error: None,
             current_cluster_time: 0,
             needs_sync: true,
             mfra_ledger: Vec::new(),
@@ -439,6 +453,9 @@ impl Demuxer {
 
     pub fn reset(&mut self) {
         self.buffer.clear();
+        self.cluster_scan_offset = 0;
+        self.decoded_audio_next_dts = None;
+        if self.needs_transcode { unsafe { reset_audio(); } }
         self.staged_video_frames.clear();
         self.staged_audio_frames.clear();
         self.staged_subtitles.clear();
@@ -468,6 +485,7 @@ impl Demuxer {
                 break;
             }
             match element {
+                Ok(MatroskaSpec::TimestampScale(scale)) => self.timestamp_scale = scale,
                 Ok(MatroskaSpec::TrackEntry(_)) => {
                     if t_num == self.video_track_id && t_dur_ns > 0 {
                         self.frame_duration = (t_dur_ns * 90000) / 1_000_000_000;
@@ -519,16 +537,10 @@ impl Demuxer {
             };
             let private_len = self.audio_private.len() as i32;
 
-            // FIX 1: Map the missing codecs so FFmpeg doesn't crash on DTS/FLAC
-            let c_codec_id = match audio_codec.as_str() {
-                "A_AC3" => 86019,
-                "A_EAC3" => 86057,
-                "A_TRUEHD" => 86060,
-                "A_DTS" => 86020,
-                "A_FLAC" => 86028,
-                "A_OPUS" => 86076,
-                _ => 0,
-            };
+            // Pass the Matroska codec name; only C interprets FFmpeg enums.
+            // The old E-AC-3 numeric value (86057) actually identified SIPR.
+            let codec_name = CString::new(audio_codec.as_str())
+                .map_err(|_| "Invalid audio codec name".to_string())?;
 
             let mut target_channels = if self.target_audio_channels > 0 {
                 self.target_audio_channels
@@ -542,14 +554,25 @@ impl Demuxer {
                 target_channels = 6;
             }
 
-            unsafe {
+            let result = unsafe {
                 init_audio(
-                    c_codec_id,
+                    codec_name.as_ptr(),
                     self.audio_sample_rate as i32,
                     target_channels as i32,
+                    self.audio_channels as i32,
                     private_ptr,
                     private_len,
-                );
+                )
+            };
+            if result < 0 {
+                let detail_ptr = unsafe { audio_error_message(result) };
+                let detail = if detail_ptr.is_null() { "Unknown FFmpeg error".into() }
+                             else { unsafe { CStr::from_ptr(detail_ptr) }.to_string_lossy().into_owned() };
+                return Err(format!(
+                    "Audio decoder initialization failed for {}: {} (code {}, {} Hz, source channels {}, output channels {})",
+                    audio_codec, detail, result, self.audio_sample_rate,
+                    self.audio_channels, target_channels
+                ));
             }
 
             // FIX 2: Save the downmixed channels so the MP4 headers match!
@@ -917,27 +940,19 @@ impl Demuxer {
         let mut last_valid_idx = 0;
         let mut found_cluster = false;
 
-        if self.buffer.len() > 10 {
-            for i in (0..self.buffer.len() - 4).rev() {
-                if self.buffer[i] == 0x1F
-                    && self.buffer[i + 1] == 0x43
-                    && self.buffer[i + 2] == 0xB6
-                    && self.buffer[i + 3] == 0x75
-                {
-                    last_valid_idx = i;
-                    found_cluster = true;
-                    break;
-                }
+        // Scan only newly appended bytes plus the three-byte boundary overlap.
+        // Complete-cluster batching is retained; an incremental EBML parser is
+        // a separate change. Do not discard arbitrary tails at a size limit.
+        let scan_end = self.buffer.len().saturating_sub(3);
+        for i in self.cluster_scan_offset.min(scan_end)..scan_end {
+            if self.buffer[i..i + 4] == [0x1F, 0x43, 0xB6, 0x75] {
+                last_valid_idx = i;
+                found_cluster = true;
             }
         }
-
-        let process_limit = if found_cluster { last_valid_idx } else { 0 };
-        let force_process = is_final || self.buffer.len() > 60 * 1024 * 1024;
-        let actual_limit = if force_process {
-            self.buffer.len()
-        } else {
-            process_limit
-        };
+        self.cluster_scan_offset = scan_end;
+        let actual_limit = if is_final { self.buffer.len() }
+                           else if found_cluster { last_valid_idx } else { 0 };
 
         if actual_limit > 0 {
             let iterator = WebmIterator::new(&self.buffer[0..actual_limit], &[]);
@@ -971,7 +986,7 @@ impl Demuxer {
                                 if abs_pts_ms_i64 < 0 {
                                     abs_pts_ms_i64 = 0;
                                 }
-                                let abs_pts_ms = abs_pts_ms_i64 as u64;
+                                let abs_pts_ms = ((abs_pts_ms_i64 as u128 * self.timestamp_scale as u128) / 1_000_000) as u64;
 
                                 if track_id == self.video_track_id {
                                     let is_keyframe = (block_data[header_len + 2] & 0x80) == 0x80;
@@ -1075,7 +1090,7 @@ impl Demuxer {
 
                                 // Save the text payload and time to our holding area
                                 pending_sub_track = track_id;
-                                pending_sub_start = abs_pts_ms_i64 as u64;
+                                pending_sub_start = ((abs_pts_ms_i64 as u128 * self.timestamp_scale as u128) / 1_000_000) as u64;
                                 pending_sub_data = block_data[offset..].to_vec();
                             }
                         }
@@ -1089,7 +1104,7 @@ impl Demuxer {
                             self.staged_subtitles.push(SubtitleCue {
                                 track_id: pending_sub_track,
                                 start_ms: pending_sub_start,
-                                duration_ms: dur,
+                                duration_ms: ((dur as u128 * self.timestamp_scale as u128) / 1_000_000) as u64,
                                 text: text_str,
                             });
 
@@ -1103,16 +1118,9 @@ impl Demuxer {
             }
         }
 
-        if found_cluster && !force_process {
-            self.buffer.drain(0..last_valid_idx); // keep unprocessed tail
-        } else if force_process {
-            if !is_final {
-                // Only keep a tiny overlap — nothing meaningful was left unread
-                let keep = self.buffer.len().min(16);
-                self.buffer.drain(0..self.buffer.len() - keep);
-            } else {
-                self.buffer.clear();
-            }
+        if actual_limit > 0 {
+            self.buffer.drain(..actual_limit);
+            self.cluster_scan_offset = self.cluster_scan_offset.saturating_sub(actual_limit);
         }
 
         self.staged_video_frames.len()
@@ -1229,17 +1237,16 @@ impl Demuxer {
             moof[audio_offset_pos..audio_offset_pos + 4].copy_from_slice(&bytes);
         }
 
-        let mut mdat = Vec::new();
-        write_box_header(&mut mdat, b"mdat", 8 + total_v + total_a);
+        // Build mdat directly in the final output: no second payload-sized Vec.
+        let mut segment = moof;
+        segment.reserve(8 + total_v as usize + total_a as usize);
+        write_box_header(&mut segment, b"mdat", 8 + total_v + total_a);
         for f in &self.staged_video_frames {
-            mdat.extend_from_slice(&f.data);
+            segment.extend_from_slice(&f.data);
         }
         for f in &self.staged_audio_frames {
-            mdat.extend_from_slice(&f.data);
+            segment.extend_from_slice(&f.data);
         }
-
-        let mut segment = moof;
-        segment.extend_from_slice(&mdat);
         self.staged_video_frames.clear();
         self.staged_audio_frames.clear();
 
@@ -1311,7 +1318,16 @@ pub extern "C" fn demuxer_init(ptr: *mut Demuxer, chunk_ptr: *const u8, chunk_le
     let demuxer = unsafe { &mut *ptr };
     let chunk = unsafe { std::slice::from_raw_parts(chunk_ptr, chunk_len) };
 
-    let init_segment = demuxer.init(chunk).unwrap_or_default();
+    demuxer.last_error = None;
+    demuxer.last_segment_len = 0;
+    let init_segment = match demuxer.init(chunk) {
+        Ok(segment) => segment,
+        Err(error) => {
+            eprintln!("Demuxer initialization failed: {}", error);
+            demuxer.last_error = CString::new(error.replace('\0', "")).ok();
+            return 0;
+        }
+    };
 
     let mut boxed_slice = init_segment.into_boxed_slice();
     demuxer.last_segment_len = boxed_slice.len(); // Store length safely!
@@ -1319,6 +1335,15 @@ pub extern "C" fn demuxer_init(ptr: *mut Demuxer, chunk_ptr: *const u8, chunk_le
     std::mem::forget(boxed_slice);
 
     segment_ptr as u32 // Only return the 32-bit pointer!
+}
+
+// Borrowed pointer: valid until the next init or demuxer destruction.
+// JavaScript must read this immediately and must NOT call free_string on it.
+#[no_mangle]
+pub extern "C" fn demuxer_get_last_error(ptr: *const Demuxer) -> *const c_char {
+    if ptr.is_null() { return std::ptr::null(); }
+    let demuxer = unsafe { &*ptr };
+    demuxer.last_error.as_ref().map_or(std::ptr::null(), |message| message.as_ptr())
 }
 
 #[no_mangle]
@@ -1596,25 +1621,31 @@ pub extern "C" fn demuxer_get_last_audio_dts(ptr: *mut Demuxer) -> u64 {
 pub extern "C" fn demuxer_decode_next_audio_frame(ptr: *mut Demuxer) -> i32 {
     let demuxer = unsafe { &mut *ptr };
 
-    if demuxer.raw_audio_queue.is_empty() {
-        return 0;
+    // Zero samples can mean codec delay; keep feeding queued packets.
+    while let Some(frame) = demuxer.raw_audio_queue.pop_front() {
+        let dts = *demuxer.decoded_audio_next_dts.get_or_insert(frame.dts);
+        let samples = unsafe { decode_audio(frame.data.as_ptr(), frame.data.len() as i32) };
+        if samples < 0 { return samples; }
+        if samples > 0 {
+            demuxer.last_audio_dts = dts;
+            demuxer.decoded_audio_next_dts = Some(dts + samples as u64);
+            return samples;
+        }
     }
+    0
+}
 
-    let frame = demuxer.raw_audio_queue.pop_front().unwrap();
-
-    // Save the exact timestamp so JS can tag the AAC frame
-    demuxer.last_audio_dts = frame.dts;
-
-    // LOG RUST HANDING OFF TO C
-    //println!(
-    //    "[Rust to C] Handing packet to C Decoder... Size: {} bytes",
-    //    frame.data.len()
-    //);
-
-    // Hand it directly to the C Decoder
-    let samples_produced = unsafe { decode_audio(frame.data.as_ptr(), frame.data.len() as i32) };
-
-    samples_produced
+#[no_mangle]
+pub extern "C" fn demuxer_flush_audio(ptr: *mut Demuxer) -> i32 {
+    let demuxer = unsafe { &mut *ptr };
+    if !demuxer.needs_transcode { return 0; }
+    let samples = unsafe { flush_audio() };
+    if samples > 0 {
+        let dts = demuxer.decoded_audio_next_dts.unwrap_or(0);
+        demuxer.last_audio_dts = dts;
+        demuxer.decoded_audio_next_dts = Some(dts + samples as u64);
+    }
+    samples
 }
 
 #[no_mangle]
