@@ -6,7 +6,7 @@
     <!--script src="https://cdn.jsdelivr.net/npm/eruda"></script>
     <script>eruda.init();</script-->
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>MKV Hardware Transcoder</title>
+    <title>MKV Browser Transcoder</title>
     <style>
         body {
             font-family: system-ui, -apple-system, sans-serif;
@@ -124,7 +124,7 @@
 
     <div class="converter-card">
         <h2>MKV Transcoder Engine</h2>
-        <p style="color: #888; font-size: 0.9rem;">Hardware-accelerated Dolby to AAC</p>
+        <p style="color: #888; font-size: 0.9rem;">In-browser audio conversion when needed</p>
 
         <label for="localFileInput" style="font-weight: bold; font-size: 0.9rem; color: #ccc;">📁 Select Local
             File:</label>
@@ -207,12 +207,14 @@
 
                 // Audio UI
                 const audiotracks = player.getAudioTracks();
+                const selectedAudio = player.getSelectedAudioTrack();
                 const audioselect = document.getElementById('audioTrackSelect');
                 audioselect.innerHTML = '';
                 audiotracks.forEach(t => {
                     const opt = document.createElement('option');
                     opt.value = t.track_number;
                     opt.innerText = `Track ${t.track_number}: ${t.codec_id} (${t.language})`;
+                    if (t.track_number === selectedAudio?.track_number) opt.selected = true;
                     audioselect.appendChild(opt);
                 });
 
@@ -233,8 +235,15 @@
             }
         });
 
-        document.getElementById('audioTrackSelect').addEventListener('change', (e) => {
-            player.setAudioTrack(e.target.value);
+        document.getElementById('audioTrackSelect').addEventListener('change', async (e) => {
+            const select = e.target;
+            select.disabled = true;
+            try { await player.setAudioTrack(select.value); }
+            catch (error) { console.error('Audio switch failed:', error); }
+            finally {
+                select.disabled = false;
+                select.value = player.getSelectedAudioTrack()?.track_number ?? '';
+            }
         });
 
         document.getElementById('subtitleTrackSelect').addEventListener('change', (e) => {

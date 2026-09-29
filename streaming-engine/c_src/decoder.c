@@ -7,6 +7,9 @@
 #include <libavutil/channel_layout.h>
 #include <libavutil/mem.h>
 #include <libavutil/error.h>
+#include <libavutil/intreadwrite.h>
+#include <libavutil/mathematics.h>
+#include <libavutil/samplefmt.h>
 #if defined(__has_include)
 # if __has_include(<emscripten.h>)
 #  include <emscripten.h>
@@ -44,6 +47,8 @@ static AVChannelLayout input_layout;
 static AVChannelLayout output_layout;
 static int input_rate;
 static int input_format = -1;
+static int64_t audio_buffer_dts;
+static int64_t next_output_dts = AV_NOPTS_VALUE;
 
 EMSCRIPTEN_KEEPALIVE
 void free_audio(void) {
@@ -59,6 +64,8 @@ void free_audio(void) {
     input_format = -1;
     input_rate = 0;
     draining = 0;
+    audio_buffer_dts = 0;
+    next_output_dts = AV_NOPTS_VALUE;
 }
 
 /* source_channels describes the compressed stream; channels is the output. */
@@ -88,6 +95,10 @@ int init_audio(const char *codec_name, int sample_rate, int channels, int source
     target_sample_rate = sample_rate;
     target_channels = channels;
     dec_ctx->sample_rate = sample_rate;
+    dec_ctx->pkt_timebase = (AVRational){1, sample_rate};
+    /* Rust supplies CodecDelay/DiscardPadding for each packet. Expose skip
+     * metadata instead of letting FFmpeg also apply OpusHead pre-skip. */
+    dec_ctx->flags2 |= AV_CODEC_FLAG2_SKIP_MANUAL;
     av_channel_layout_default(&dec_ctx->ch_layout, source_channels);
     av_channel_layout_default(&output_layout, target_channels);
     if (extradata_size > 0) {
@@ -115,11 +126,39 @@ void reset_audio(void) {
     input_format = -1;
     input_rate = 0;
     draining = 0;
+    audio_buffer_dts = 0;
+    next_output_dts = AV_NOPTS_VALUE;
 }
 
 static int append_frame(int written) {
     if (frame->sample_rate <= 0 || frame->nb_samples < 0 ||
         frame->ch_layout.nb_channels <= 0) return AVERROR_INVALIDDATA;
+    uint32_t trim_start = 0, trim_end = 0;
+    const AVFrameSideData *skip = av_frame_get_side_data(frame, AV_FRAME_DATA_SKIP_SAMPLES);
+    if (skip && skip->size >= 10) {
+        trim_start = AV_RL32(skip->data);
+        trim_end = AV_RL32(skip->data + 4);
+    }
+    if (trim_start > (uint32_t)frame->nb_samples ||
+        trim_end > (uint32_t)frame->nb_samples - trim_start) return AVERROR_INVALIDDATA;
+    int64_t pts = frame->pts != AV_NOPTS_VALUE ? frame->pts :
+        (next_output_dts != AV_NOPTS_VALUE ? next_output_dts : 0);
+    pts += av_rescale_q(trim_start, (AVRational){1, frame->sample_rate}, dec_ctx->pkt_timebase);
+    int samples = frame->nb_samples - trim_start - trim_end;
+    if (pts < 0 && samples > 0) {
+        int64_t negative = av_rescale_rnd(-pts, frame->sample_rate, target_sample_rate, AV_ROUND_UP);
+        int extra = negative < samples ? (int)negative : samples;
+        trim_start += extra;
+        samples -= extra;
+        pts += av_rescale_q(extra, (AVRational){1, frame->sample_rate}, dec_ctx->pkt_timebase);
+    }
+    if (!samples) return 0;
+    if (trim_start) {
+        int ret = av_samples_copy(frame->extended_data, frame->extended_data, 0, trim_start,
+                                  samples, frame->ch_layout.nb_channels, frame->format);
+        if (ret < 0) return ret;
+    }
+    frame->nb_samples = samples;
     int available = MAX_SAMPLES - written;
     if (available <= 0) return AVERROR(ENOSPC);
 
@@ -132,6 +171,8 @@ static int append_frame(int written) {
             memcpy(audio_buffer + ch * MAX_SAMPLES + written,
                    frame->extended_data[ch], (size_t)frame->nb_samples * sizeof(float));
         }
+        if (!written) audio_buffer_dts = pts;
+        next_output_dts = pts + frame->nb_samples;
         return frame->nb_samples;
     }
 
@@ -157,8 +198,15 @@ static int append_frame(int written) {
     uint8_t *out[MAX_CHANNELS];
     for (int ch = 0; ch < target_channels; ++ch)
         out[ch] = (uint8_t *)(audio_buffer + ch * MAX_SAMPLES + written);
-    return swr_convert(swr, out, available,
-                       (const uint8_t **)frame->extended_data, frame->nb_samples);
+    int64_t output_pts = pts - av_rescale_q(swr_get_delay(swr, frame->sample_rate),
+        (AVRational){1, frame->sample_rate}, dec_ctx->pkt_timebase);
+    int produced = swr_convert(swr, out, available,
+                              (const uint8_t **)frame->extended_data, frame->nb_samples);
+    if (produced > 0) {
+        if (!written) audio_buffer_dts = output_pts;
+        next_output_dts = output_pts + produced;
+    }
+    return produced;
 }
 
 static int receive_available(int *written) {
@@ -177,7 +225,7 @@ static int receive_available(int *written) {
  * or a negative FFmpeg error. Every input packet is padded and retained while
  * sending; receive_available drains ALL frames, not just the first one. */
 EMSCRIPTEN_KEEPALIVE
-int decode_audio(const uint8_t *data, int size) {
+int decode_audio(const uint8_t *data, int size, int64_t pts, uint32_t trim_start, uint32_t trim_end) {
     if (!dec_ctx || !data || size <= 0 || draining) return AVERROR(EINVAL);
     if ((unsigned int)size > UINT_MAX - AV_INPUT_BUFFER_PADDING_SIZE)
         return AVERROR(EINVAL);
@@ -189,6 +237,12 @@ int decode_audio(const uint8_t *data, int size) {
     av_packet_unref(pkt);
     pkt->data = packet_buffer;
     pkt->size = size;
+    pkt->pts = pkt->dts = pts;
+    uint8_t *skip = av_packet_new_side_data(pkt, AV_PKT_DATA_SKIP_SAMPLES, 10);
+    if (!skip) return AVERROR(ENOMEM);
+    AV_WL32(skip, trim_start);
+    AV_WL32(skip + 4, trim_end);
+    skip[8] = skip[9] = 0;
     int written = 0;
     int ret = avcodec_send_packet(dec_ctx, pkt);
     if (ret == AVERROR(EAGAIN)) {
@@ -225,6 +279,8 @@ int flush_audio(void) {
             out[ch] = (uint8_t *)(audio_buffer + ch * MAX_SAMPLES + written);
         ret = swr_convert(swr, out, MAX_SAMPLES - written, NULL, 0);
         if (ret < 0) return ret;
+        if (!written) audio_buffer_dts = next_output_dts != AV_NOPTS_VALUE ? next_output_dts : 0;
+        if (next_output_dts != AV_NOPTS_VALUE) next_output_dts += ret;
         written += ret;
     }
     return written;
@@ -232,6 +288,8 @@ int flush_audio(void) {
 
 EMSCRIPTEN_KEEPALIVE
 float *get_audio_ptr(void) { return audio_buffer; }
+
+int64_t get_decoded_audio_dts(void) { return audio_buffer_dts; }
 
 /* Borrowed error text for Rust's initialization diagnostic. */
 const char *audio_error_message(int code) {

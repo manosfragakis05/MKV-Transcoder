@@ -1,5 +1,6 @@
 # Rust & Cargo Build Cache
 /streaming-engine/target/
+/streaming-engine/tests/parser/target/
 **/*.rs.bk
 
 # C & FFmpeg Source Code
