@@ -53,6 +53,106 @@ pub struct MkvTrackInfo {
     pub seek_pre_roll_ns: u64,
 }
 
+struct HevcConfig {
+    data: Vec<u8>,
+    codec_string: String,
+    nal_length_size: usize,
+    hvc1: bool,
+    parameter_sets: Vec<Vec<u8>>,
+}
+
+impl HevcConfig {
+    fn parse(private: &[u8]) -> Result<Self, String> {
+        if private.len() < 23 || private[0] != 1 {
+            return Err("Invalid HEVC decoder configuration record".into());
+        }
+        let nal_length_size = (private[21] & 3) as usize + 1;
+        if nal_length_size == 3 { return Err("Invalid HEVC NAL length size".into()); }
+        let mut data = private.to_vec();
+        let mut parameter_sets = Vec::new();
+        let mut array_headers = Vec::new();
+        let mut present = 0u8;
+        let mut offset = 23;
+        for _ in 0..private[22] {
+            if offset + 3 > private.len() { return Err("Truncated HEVC parameter array".into()); }
+            let array_header = offset;
+            let nal_type = private[offset] & 0x3f;
+            let count = u16::from_be_bytes([private[offset + 1], private[offset + 2]]);
+            offset += 3;
+            for _ in 0..count {
+                if offset + 2 > private.len() { return Err("Truncated HEVC parameter length".into()); }
+                let length = u16::from_be_bytes([private[offset], private[offset + 1]]) as usize;
+                offset += 2;
+                if length < 2 || length > private.len() - offset {
+                    return Err("Invalid HEVC parameter length".into());
+                }
+                let nal = &private[offset..offset + length];
+                if (nal[0] >> 1) & 0x3f != nal_type {
+                    return Err("HEVC parameter array type mismatch".into());
+                }
+                if (32..=34).contains(&nal_type) {
+                    present |= 1 << (nal_type - 32);
+                    parameter_sets.push(nal.to_vec());
+                }
+                offset += length;
+            }
+            if (32..=34).contains(&nal_type) { array_headers.push(array_header); }
+        }
+        if offset != private.len() { return Err("Unexpected trailing HEVC configuration data".into()); }
+        // hvc1 requires VPS/SPS/PPS in hvcC, complete arrays, and no in-band
+        // parameter sets. Keep hev1 when the configuration lacks a full set.
+        let hvc1 = present == 7;
+        if hvc1 {
+            for header in array_headers { data[header] |= 0x80; }
+        }
+        let space = match private[1] >> 6 { 1 => "A", 2 => "B", 3 => "C", _ => "" };
+        let profile = private[1] & 0x1f;
+        let tier = if private[1] & 0x20 == 0 { 'L' } else { 'H' };
+        let compatibility = u32::from_be_bytes(private[2..6].try_into().unwrap()).reverse_bits();
+        let mut codec_string = format!("{}.{}{}.{:X}.{}{}",
+            if hvc1 { "hvc1" } else { "hev1" }, space, profile, compatibility, tier, private[12]);
+        let constraints = &private[6..12];
+        if let Some(last) = constraints.iter().rposition(|&byte| byte != 0) {
+            for byte in &constraints[..=last] { codec_string.push_str(&format!(".{:02X}", byte)); }
+        }
+        Ok(Self { data, codec_string, nal_length_size, hvc1, parameter_sets })
+    }
+
+    fn sample_entry(&self) -> &'static [u8; 4] {
+        if self.hvc1 { b"hvc1" } else { b"hev1" }
+    }
+
+    fn package_sample(&self, sample: &[u8]) -> Result<Vec<u8>, String> {
+        let mut output = Vec::with_capacity(sample.len());
+        let mut offset = 0;
+        while offset < sample.len() {
+            let start = offset;
+            if sample.len() - offset < self.nal_length_size {
+                return Err("Truncated HEVC NAL length".into());
+            }
+            let mut length = 0usize;
+            for &byte in &sample[offset..offset + self.nal_length_size] {
+                length = (length << 8) | byte as usize;
+            }
+            offset += self.nal_length_size;
+            if length < 2 || length > sample.len() - offset {
+                return Err("Invalid HEVC sample NAL length".into());
+            }
+            let nal = &sample[offset..offset + length];
+            let nal_type = (nal[0] >> 1) & 0x3f;
+            offset += length;
+            if self.hvc1 && (32..=34).contains(&nal_type) {
+                if !self.parameter_sets.iter().any(|parameter| parameter == nal) {
+                    return Err("HEVC parameter sets changed during hvc1 playback; reload with a consistent video configuration".into());
+                }
+            } else {
+                output.extend_from_slice(&sample[start..offset]);
+            }
+        }
+        Ok(output)
+    }
+}
+
 fn codec_delay_ns(codec: &str, private: &[u8], declared: Option<u64>) -> u64 {
     declared.unwrap_or_else(|| {
         if codec == "A_OPUS" && private.len() >= 12 && private.starts_with(b"OpusHead") {
@@ -244,7 +344,8 @@ pub extern "C" fn get_mkv_info_fast_json(ptr: *const u8, len: usize) -> *mut c_c
                 "avc1.4d401e".to_string()
             }
         } else if codec == "V_MPEGH/ISO/HEVC" {
-            "hev1.1.6.L93.B0".to_string()
+            HevcConfig::parse(private_data).map(|config| config.codec_string)
+                .unwrap_or_else(|_| "unknown".into())
         } else if codec == "A_AAC" || codec.starts_with("A_AAC/") {
             if private_data.len() >= 2 {
                 let object_type = (private_data[0] & 0xF8) >> 3;
@@ -603,6 +704,7 @@ pub struct Demuxer {
     width: u16,
     height: u16,
     codec_private: Vec<u8>,
+    hevc_config: Option<HevcConfig>,
     audio_private: Vec<u8>,
     audio_sample_rate: u32,
     audio_channels: u16,
@@ -657,6 +759,7 @@ impl Demuxer {
             width,
             height,
             codec_private: Vec::new(),
+            hevc_config: None,
             audio_private: Vec::new(),
             audio_sample_rate: 48000,
             audio_channels: 2,
@@ -766,6 +869,10 @@ impl Demuxer {
         if t_num == self.video_track_id && t_dur_ns > 0 {
             self.frame_duration = (t_dur_ns * 90000) / 1_000_000_000;
         }
+
+        self.hevc_config = if self.codec_id == "V_MPEGH/ISO/HEVC" {
+            Some(HevcConfig::parse(&self.codec_private)?)
+        } else { None };
 
         // Use codec headers for the actual decoded clock in BOTH routes. Opus
         // always decodes at 48 kHz; FLAC's STREAMINFO is authoritative.
@@ -971,8 +1078,9 @@ impl Demuxer {
         mp4.extend_from_slice(&1u32.to_be_bytes());
 
         let is_hevc = self.codec_id == "V_MPEGH/ISO/HEVC";
-        let sample_entry_tag = if is_hevc { b"hev1" } else { b"avc1" };
+        let sample_entry_tag = self.hevc_config.as_ref().map_or(b"avc1", HevcConfig::sample_entry);
         let config_box_tag = if is_hevc { b"hvcC" } else { b"avcC" };
+        let config_data = self.hevc_config.as_ref().map_or(self.codec_private.as_slice(), |config| config.data.as_slice());
 
         let sample_entry = start_box(&mut mp4, sample_entry_tag);
         mp4.extend_from_slice(&[0; 6]);
@@ -990,9 +1098,9 @@ impl Demuxer {
         write_box_header(
             &mut mp4,
             config_box_tag,
-            (8 + self.codec_private.len()) as u32,
+            (8 + config_data.len()) as u32,
         );
-        mp4.extend_from_slice(&self.codec_private);
+        mp4.extend_from_slice(config_data);
         end_box(&mut mp4, sample_entry);
         end_box(&mut mp4, stsd);
 
@@ -1241,13 +1349,18 @@ impl Demuxer {
         }
 
         let offset = header_len + 3;
-        let size = (block_data.len() - offset) as u32;
         let rel_time = i16::from_be_bytes([block_data[header_len], block_data[header_len + 1]]);
         let abs_pts_ms_i64 = (self.current_cluster_time as i64 + rel_time as i64).max(0);
         let abs_pts_ms =
             ((abs_pts_ms_i64 as u128 * self.timestamp_scale as u128) / 1_000_000) as u64;
 
         if track_id == self.video_track_id {
+            let data = match &self.hevc_config {
+                Some(config) => config.package_sample(&block_data[offset..])?,
+                None => block_data[offset..].to_vec(),
+            };
+            if data.is_empty() { return Ok(()); }
+            let size = data.len() as u32;
             let pts = abs_pts_ms * 90;
             if self.base_decode_time > 0 {
                 let gap = pts as i64 - self.base_decode_time as i64;
@@ -1263,7 +1376,7 @@ impl Demuxer {
             let ctts = (pts as i64 - dts as i64) as i32;
             self.staged_video_frames.push(Frame {
                 size,
-                data: block_data[offset..].to_vec(),
+                data,
                 is_keyframe,
                 dts,
                 duration: self.frame_duration as u32,
@@ -2108,6 +2221,66 @@ fn parse_lacing(block_data: &[u8], header_len: usize) -> Vec<&[u8]> {
 #[cfg(test)]
 mod parse_chunk_tests {
     use super::*;
+
+    fn hevc_private() -> Vec<u8> {
+        let mut private = vec![1, 2, 0x20, 0, 0, 0, 0x90, 0, 0, 0, 0, 0, 120,
+            0xf0, 0, 0xfc, 0xfd, 0xfa, 0xfa, 0, 0, 0x0f, 3];
+        for kind in 32..=34 {
+            private.extend_from_slice(&[kind, 0, 1, 0, 3, kind << 1, 1, 0xaa]);
+        }
+        private
+    }
+
+    #[test]
+    fn hevc_codec_strings_follow_profile_tier_level_and_constraints() {
+        let private = hevc_private();
+        let config = HevcConfig::parse(&private).unwrap();
+        assert_eq!(config.codec_string, "hvc1.2.4.L120.90");
+        assert_eq!(config.sample_entry(), b"hvc1");
+        for index in [23, 31, 39] { assert_eq!(config.data[index] & 0x80, 0x80); }
+        let mut high_tier = private.clone();
+        high_tier[1] = 0xa2; // Profile space B, high tier, Main 10.
+        high_tier[11] = 1;
+        assert_eq!(HevcConfig::parse(&high_tier).unwrap().codec_string,
+            "hvc1.B2.4.H120.90.00.00.00.00.01");
+        let mut incomplete = private[..39].to_vec();
+        incomplete[22] = 2; // No PPS: do not advertise hvc1.
+        let config = HevcConfig::parse(&incomplete).unwrap();
+        assert_eq!(config.codec_string, "hev1.2.4.L120.90");
+        assert_eq!(config.sample_entry(), b"hev1");
+        for length in 0..private.len() { assert!(HevcConfig::parse(&private[..length]).is_err()); }
+    }
+
+    #[test]
+    fn hvc1_samples_remove_repeated_parameter_sets_and_preserve_other_nals() {
+        for length_size in [1, 2, 4] {
+            let mut private = hevc_private();
+            private[21] = (private[21] & 0xfc) | (length_size - 1);
+            let config = HevcConfig::parse(&private).unwrap();
+            let frame = [40, 1, 0x12, 0x34]; // IDR_N_LP.
+            let prefix = |nal: &[u8]| {
+                let length = (nal.len() as u32).to_be_bytes();
+                [length[4 - length_size as usize..].to_vec(), nal.to_vec()].concat()
+            };
+            let mut sample = Vec::new();
+            for parameter in &config.parameter_sets { sample.extend(prefix(parameter)); }
+            sample.extend(prefix(&frame));
+            let expected = prefix(&frame);
+            assert_eq!(config.package_sample(&sample).unwrap(), expected);
+            assert!(config.package_sample(&sample[..sample.len() - 1]).is_err());
+            assert!(config.package_sample(&prefix(&[64, 1, 0xbb])).is_err());
+            // Repackaged sizes must reach both trun and mdat, not the MKV size.
+            let mut demuxer = Demuxer::new(1, 0, 1920, 1080, 0.0, "V_MPEGH/ISO/HEVC".into());
+            demuxer.hevc_config = Some(config);
+            let block = [&[0x81, 0, 0, 0x80][..], &sample].concat();
+            demuxer.stage_media_block(&block, true, 0).unwrap();
+            assert_eq!(demuxer.staged_video_frames[0].size, expected.len() as u32);
+            assert_eq!(demuxer.staged_media_bytes, expected.len());
+            let fragment = demuxer.get_mp4_segment();
+            let mdat = fragment.windows(4).position(|tag| tag == b"mdat").unwrap();
+            assert_eq!(&fragment[mdat + 4..], &expected);
+        }
+    }
 
     fn ebml_element(id: &[u8], payload: &[u8]) -> Vec<u8> {
         let mut bytes = id.to_vec();

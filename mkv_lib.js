@@ -125,17 +125,18 @@ class MKVFetcher {
         let finalSize = null;
 
         // Phase 1: Try HEAD
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), 3000);
         try {
-            const controller = new AbortController();
-            const timeoutId = setTimeout(() => controller.abort(), 3000);
             const headRes = await fetch(this.source, { method: 'HEAD', signal: controller.signal });
-            clearTimeout(timeoutId);
 
             const length = parseInt(headRes.headers.get('content-length'));
             // Safety check: Ensure length is a valid number larger than 1 byte
             if (length && length > 1) finalSize = length;
         } catch (e) {
             console.log("🌐 [Network] HEAD failed or timed out.");
+        } finally {
+            clearTimeout(timeoutId);
         }
 
         // Phase 2: The 1-Byte Range Request
@@ -172,7 +173,6 @@ class MKVFetcher {
                 if (length && length > 1) finalSize = length;
 
                 if (getRes.body) await getRes.body.cancel().catch(() => { });
-                watchdog.controller.abort(); // we only wanted the headers — cut the body now that we have them
             } catch (e) { }
             finally {
                 watchdog.dispose();
@@ -273,6 +273,11 @@ class MKVFetcher {
                     yield part;
                 }
             }
+        } catch (error) {
+            // Fetch implementations may reject body reads with AbortError even
+            // when the watchdog supplied a more useful TimeoutError reason.
+            if (watchdog.signal.aborted) throw watchdog.signal.reason || error;
+            throw error;
         } finally {
             watchdog.dispose();
             if (reader) {
@@ -282,7 +287,8 @@ class MKVFetcher {
             } else if (response?.body) {
                 await response.body.cancel().catch(() => {});
             }
-            watchdog.controller.abort();
+            // cancel() already closes the body. Abort only on a real timeout or
+            // external cancellation, not after every successful range read.
         }
     }
 
@@ -480,6 +486,17 @@ class CoreEngine {
 
     log(msg) { console.log("Engine:", msg); }
 
+    _reportError(error, context) {
+        if (this._destroying || this._streamError) return;
+        this._streamError = error;
+        // A fatal media error invalidates queued appends and stops the producer.
+        // Preserve this cause instead of replacing it with appendBuffer errors.
+        ++this.currentStreamId;
+        this.abortController?.abort(error);
+        console.error(context, error);
+        this.onError?.(error);
+    }
+
     _resetState() {
         this.isFetching = false;
         if (this.abortController) this.abortController.abort();
@@ -634,6 +651,7 @@ class CoreEngine {
     }
 
     async preload(fetcher) {
+        if (!MSE) throw new Error('This browser does not support MediaSource playback. Try a newer browser.');
         this._resetState();
         this.sourceInput = fetcher;
 
@@ -655,78 +673,73 @@ class CoreEngine {
 
 
         while (!clusterFound && absoluteFileOffset < this.sourceInput.size && currentSize < maxProbe) {
-            const probeController = new AbortController();
             let jumped = false;
 
             // 1. Calculate a bounded end to stop ghost connections
             const probeEnd = Math.min(absoluteFileOffset + capacity, this.sourceInput.size);
 
-            try {
-                // 2. Request only up to probeEnd instead of this.sourceInput.size
-                for await (const chunk of this.sourceInput.stream(absoluteFileOffset, probeEnd, probeController.signal)) {
+            // 2. Request only up to probeEnd instead of this.sourceInput.size
+            for await (const chunk of this.sourceInput.stream(absoluteFileOffset, probeEnd)) {
 
 
-                    if (currentSize + chunk.length > capacity) {
-                        let oldPtr = ptr;
-                        let oldCapacity = capacity;
-                        capacity = Math.max(capacity * 2, currentSize + chunk.length);
-                        ptr = wasm._alloc_memory(capacity);
-                        let freshBuffer = getWasmMemory();
-                        let oldView = new Uint8Array(freshBuffer, oldPtr, currentSize);
-                        let newWasmHeap = new Uint8Array(freshBuffer, ptr, capacity);
-                        newWasmHeap.set(oldView);
-                        wasm._free_memory(oldPtr, oldCapacity);
-                        wasmHeap = newWasmHeap;
-                    } else if (wasmHeap.buffer.byteLength === 0) {
-                        wasmHeap = new Uint8Array(getWasmMemory(), ptr, capacity);
+                if (currentSize + chunk.length > capacity) {
+                    let oldPtr = ptr;
+                    let oldCapacity = capacity;
+                    capacity = Math.max(capacity * 2, currentSize + chunk.length);
+                    ptr = wasm._alloc_memory(capacity);
+                    let freshBuffer = getWasmMemory();
+                    let oldView = new Uint8Array(freshBuffer, oldPtr, currentSize);
+                    let newWasmHeap = new Uint8Array(freshBuffer, ptr, capacity);
+                    newWasmHeap.set(oldView);
+                    wasm._free_memory(oldPtr, oldCapacity);
+                    wasmHeap = newWasmHeap;
+                } else if (wasmHeap.buffer.byteLength === 0) {
+                    wasmHeap = new Uint8Array(getWasmMemory(), ptr, capacity);
+                }
+
+                wasmHeap.set(chunk, currentSize);
+
+                let scanStart = Math.max(0, currentSize - 8);
+                currentSize += chunk.length;
+                absoluteFileOffset += chunk.length;
+
+                for (let i = scanStart; i < currentSize - 4; i++) {
+                    if (wasmHeap[i] === 0x1F && wasmHeap[i + 1] === 0x43 &&
+                        wasmHeap[i + 2] === 0xB6 && wasmHeap[i + 3] === 0x75) {
+                        console.log(`[Probe] CLUSTER FOUND at absolute offset: ${absoluteFileOffset - currentSize + i}`); // ADD THIS
+
+                        clusterFound = true;
+                        this.firstClusterOffset = absoluteFileOffset - currentSize + i;
+                        firstClusterIndex = i; // Save exact byte where headers end
+
+                        break;
                     }
 
-                    wasmHeap.set(chunk, currentSize);
+                    if (wasmHeap[i] === 0x19 && wasmHeap[i + 1] === 0x41 &&
+                        wasmHeap[i + 2] === 0xA4 && wasmHeap[i + 3] === 0x69) {
 
-                    let scanStart = Math.max(0, currentSize - 8);
-                    currentSize += chunk.length;
-                    absoluteFileOffset += chunk.length;
+                        const vint = readVintJS(wasmHeap, i + 4, currentSize);
+                        if (vint) {
+                            if (vint.value < 1024 * 1024) continue;
 
-                    for (let i = scanStart; i < currentSize - 4; i++) {
-                        if (wasmHeap[i] === 0x1F && wasmHeap[i + 1] === 0x43 &&
-                            wasmHeap[i + 2] === 0xB6 && wasmHeap[i + 3] === 0x75) {
-                            console.log(`[Probe] CLUSTER FOUND at absolute offset: ${absoluteFileOffset - currentSize + i}`); // ADD THIS
+                            const skipAmount = 4 + vint.length + vint.value;
+                            this.log(`Attachments skipped! Size: ${(vint.value / 1024 / 1024).toFixed(2)} MB.`);
 
-                            clusterFound = true;
-                            this.firstClusterOffset = absoluteFileOffset - currentSize + i;
-                            firstClusterIndex = i; // Save exact byte where headers end
+                            const startOfBufferOffset = absoluteFileOffset - currentSize;
+                            absoluteFileOffset = startOfBufferOffset + i + skipAmount;
+                            currentSize = i;
 
-                            probeController.abort();
+                            jumped = true;
                             break;
                         }
-
-                        if (wasmHeap[i] === 0x19 && wasmHeap[i + 1] === 0x41 &&
-                            wasmHeap[i + 2] === 0xA4 && wasmHeap[i + 3] === 0x69) {
-
-                            const vint = readVintJS(wasmHeap, i + 4, currentSize);
-                            if (vint) {
-                                if (vint.value < 1024 * 1024) continue;
-
-                                const skipAmount = 4 + vint.length + vint.value;
-                                this.log(`Attachments skipped! Size: ${(vint.value / 1024 / 1024).toFixed(2)} MB.`);
-
-                                const startOfBufferOffset = absoluteFileOffset - currentSize;
-                                absoluteFileOffset = startOfBufferOffset + i + skipAmount;
-                                currentSize = i;
-
-                                jumped = true;
-                                probeController.abort();
-                                break;
-                            }
-                        }
                     }
-
-                    if (clusterFound || jumped) break;
-                    if (currentSize >= maxProbe) break;
                 }
-            } catch (err) {
-                if (err?.name !== 'AbortError') throw err;
+
+                if (clusterFound || jumped) break;
+                if (currentSize >= maxProbe) break;
             }
+            // Leaving the async iterator cancels its reader without aborting a
+            // successful fetch. Real fetch failures must propagate to load().
             if (clusterFound) break;
         }
 
@@ -751,24 +764,21 @@ class CoreEngine {
             : null;
 
         if (!videoTrack) {
-            console.error(" [Debug] FATAL: Rust failed to find a video track! The MKV headers might be corrupted from the attachment jump.");
-            return;
+            throw new Error('No video track found in the MKV headers.');
         }
 
         if (videoTrack.codec_id !== "V_MPEG4/ISO/AVC" && videoTrack.codec_id !== "V_MPEGH/ISO/HEVC") {
             this.log(`Critical: Unsupported video codec ${videoTrack.codec_id}`);
             alert(`Sorry, only H.264 and HEVC (H.265) video tracks are supported!`);
             throw new Error("Unsupported video codec.");
+        }
+
+        if (!isMseTypeSupported(`video/mp4; codecs="${videoTrack.codec_string}"`)) {
+            throw new Error(`This browser/device cannot play ${videoTrack.codec_string} video (${videoTrack.width}x${videoTrack.height}). Try a compatible H.264 file; this player does not convert video.`);
         }
 
         this.audioTracks = this.mkvHeader.tracks.filter(t => t.track_type === "audio");
         const { track: audioTrack, canPlayNatively } = await this._selectInitialAudioTrack(videoTrack);
-
-        if (videoTrack.codec_id !== "V_MPEG4/ISO/AVC" && videoTrack.codec_id !== "V_MPEGH/ISO/HEVC") {
-            this.log(`Critical: Unsupported video codec ${videoTrack.codec_id}`);
-            alert(`Sorry, only H.264 and HEVC (H.265) video tracks are supported!`);
-            throw new Error("Unsupported video codec.");
-        }
 
         if (this.mkvHeader.cues_position) {
             const pos = this.segmentPayloadStart + Number(this.mkvHeader.cues_position);
@@ -971,17 +981,16 @@ class CoreEngine {
         if (this._retryingAudio || this._destroying) return;
         const mediaError = this.video?.error;
         const diagnostic = mediaError?.message || '';
-        const error = new Error(`Media playback failed${mediaError ? ` (code ${mediaError.code})` : ''}${diagnostic ? `: ${diagnostic}` : '.'}`);
+        const codec = this.videoTrack?.codec_string;
+        const error = new Error(`Media playback failed${mediaError ? ` (code ${mediaError.code})` : ''}${diagnostic ? `: ${diagnostic}` : '.'}${codec ? ` Video: ${codec}.` : ''}`);
         const audioDecoderFailure = (mediaError?.code === 3 || mediaError?.code === 4) &&
             /\baudio\b/i.test(diagnostic) && !/\bvideo\b/i.test(diagnostic);
         if (audioDecoderFailure && this.audioTrack && !this.needsAudioTranscode && !this._audioFallbackAttempted) {
             this._retryAudioAsAac(error).catch(failure => {
-                this._streamError = failure;
-                console.error('AAC retry failed:', failure);
+                this._reportError(failure, 'AAC retry failed:');
             });
         } else if (!this._destroying) {
-            this._streamError = error;
-            console.error('Playback failed:', error);
+            this._reportError(error, 'Playback failed:');
         }
     }
 
@@ -1100,13 +1109,11 @@ class CoreEngine {
             if (source !== this.mediaSource || this._retryingAudio || this._destroying) return;
             if (nativeAudioTypeRejected && !this._audioFallbackAttempted) {
                 this._retryAudioAsAac(error).catch(failure => {
-                    this._streamError = failure;
-                    console.error('AAC retry failed:', failure);
+                    this._reportError(failure, 'AAC retry failed:');
                 });
                 return;
             }
-            this._streamError = error;
-            console.error("Engine Crash in _onSourceOpen:", error);
+            this._reportError(error, 'Engine Crash in _onSourceOpen:');
         }
     }
 
@@ -1156,19 +1163,17 @@ class CoreEngine {
         const id = this.currentStreamId;
         this.isFetching = true;
         this._streamPromise = this._runStream(id).catch(error => {
-            if (id === this.currentStreamId && error?.name !== 'AbortError') {
+            if (id === this.currentStreamId) {
                 if (error.requiresAudioTranscode && !this.needsAudioTranscode &&
                     !this.isRecording && !this._audioFallbackAttempted) {
                     // Do not await here: the retry first waits for this stream
                     // promise to settle before destroying its demuxer.
                     this._retryAudioAsAac(error).catch(failure => {
-                        this._streamError = failure;
-                        console.error('AAC retry failed:', failure);
+                        this._reportError(failure, 'AAC retry failed:');
                     });
                     return;
                 }
-                this._streamError = error;
-                console.error('Stream error:', error);
+                this._reportError(error, 'Stream error:');
             }
         }).finally(() => {
             this._streamPromise = null;
@@ -1423,8 +1428,7 @@ class CoreEngine {
             this._lastEviction = 0;
             if (this.needsAudioTranscode) await this._bootAudioEncoder(this.audioTrack);
         } catch (error) {
-            this._streamError = error;
-            console.error('Seek failed:', error);
+            this._reportError(error, 'Seek failed:');
         } finally { this.isSeeking = false; }
         this._streamLoop();
     }
@@ -1472,8 +1476,7 @@ class CoreEngine {
             this.currentOffset = this._audioSeekOffset(time);
             this._lastEviction = 0;
         } catch (error) {
-            this._streamError = error;
-            console.error('Audio track change failed:', error);
+            this._reportError(error, 'Audio track change failed:');
             throw error;
         } finally { this.isSeeking = false; }
         this._streamLoop();
@@ -1531,7 +1534,17 @@ class CoreEngine {
     }
 
     _appendToBuffer(data, id = this.currentStreamId) {
-        return this._queueBufferOperation(buffer => buffer.appendBuffer(data), id);
+        return this._queueBufferOperation(buffer => {
+            if (this.video?.error) {
+                this._onPlaybackError();
+                throw this._streamError || new Error('The media element has failed.');
+            }
+            try { buffer.appendBuffer(data); }
+            catch (error) {
+                if (this.video?.error) this._onPlaybackError();
+                throw this._streamError || error;
+            }
+        }, id);
     }
 
     async _runGarbageCollector() {
@@ -1629,6 +1642,7 @@ class CoreEngine {
             this.downloadBuffer = [];
             this.textTracks = {};
             this.onDownloadProgress = null;
+            this.onError = null;
             this._streamError = null;
             this._gcPending = false;
             this._bufferQueue = Promise.resolve();
@@ -1690,6 +1704,7 @@ export class MKVPlayer {
         if (!videoElement) throw new Error("MKVPlayer requires a <video> element!");
         this.video = videoElement;
         this.engine = null;
+        this.onError = null;
     }
 
     async load(source) {
@@ -1706,6 +1721,7 @@ export class MKVPlayer {
         if (cached) { await cached.destroy(); streamDictionary.delete(key); }
         await feed(source);
         this.engine = streamDictionary.get(key);
+        this.engine.onError = error => this.onError?.(error);
         this.engine.attachVideo(this.video);
     }
 
@@ -1716,7 +1732,7 @@ export class MKVPlayer {
             this.engine._needsPlaybackReset = false;
         }
         return this.video.play().catch(e => {
-            if (e.name !== 'AbortError') console.error("Play prevented:", e);
+            if (e.name !== 'AbortError') throw e;
         });
     }
 

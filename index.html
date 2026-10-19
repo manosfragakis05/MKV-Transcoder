@@ -3,8 +3,14 @@
 
 <head>
     <meta charset="UTF-8">
-    <!--script src="https://cdn.jsdelivr.net/npm/eruda"></script>
-    <script>eruda.init();</script-->
+    <script>const streamingFetch = window.fetch;</script>
+    <script src="https://cdn.jsdelivr.net/npm/eruda"></script>
+    <script>
+        // Eruda installs fetch hooks when loaded, even without its Network tab.
+        // Its response clones read binary media as text and reject on cancellation.
+        window.fetch = streamingFetch;
+        window.eruda?.init({ tool: ['console', 'info'] });
+    </script>
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>MKV Browser Transcoder</title>
     <style>
@@ -167,6 +173,11 @@
 
         let player = new MKVPlayer(document.getElementById('videoPlayer'));
         let isStarting = false; // The UI Lock
+        const statusText = document.getElementById('statusText');
+        const showError = error => {
+            statusText.textContent = `Playback failed: ${error.message}`;
+            console.error('Player failed:', error);
+        };
 
         document.getElementById('startBtn').addEventListener('click', async () => {
             if (isStarting) return;
@@ -182,6 +193,9 @@
 
             isStarting = true; // Lock the button
             document.getElementById('startBtn').innerText = "Loading...";
+            statusText.textContent = 'Loading media...';
+            document.getElementById('trackControls').style.display = 'none';
+            document.getElementById('downloadBtn').style.display = 'none';
 
             try {
                 await player.destroy();
@@ -197,13 +211,12 @@
                 container.appendChild(newVideo);
 
                 player = new MKVPlayer(newVideo);
+                player.onError = showError;
                 await player.load(targetSource);
 
                 newVideo.style.display = 'block';
                 document.getElementById('trackControls').style.display = 'block';
                 document.getElementById('downloadBtn').style.display = 'block';
-
-                player.play();
 
                 // Audio UI
                 const audiotracks = player.getAudioTracks();
@@ -229,6 +242,18 @@
                     if (index === 0) opt.selected = true; // Match the engine's default
                     subselect.appendChild(opt);
                 });
+                statusText.textContent = 'Buffering...';
+                newVideo.addEventListener('playing', () => {
+                    statusText.textContent = 'Playing';
+                });
+                try {
+                    await player.play();
+                } catch (error) {
+                    if (error.name !== 'NotAllowedError') throw error;
+                    statusText.textContent = 'Ready. Tap Play on the video to start playback.';
+                }
+            } catch (error) {
+                showError(error);
             } finally {
                 isStarting = false; // Unlock
                 document.getElementById('startBtn').innerText = "Start Player";
