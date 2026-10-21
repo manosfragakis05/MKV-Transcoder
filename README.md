@@ -28,7 +28,11 @@ Absolutely no backend server required. It works completely offline.
 
 * [ ] **Standard MP4 Multiplexing:** Rewrite the remuxer to build a master `moov` atom at the end of the file, allowing users to download the full, transcoded `.mp4` for offline hardware players (iPods, TVs).
 * [ ] **Dynamic Audio Resampling:** Compile `libswresample` into the WASM pipeline to support downsampling rare 96kHz/88.2kHz tracks to the standard 48kHz for the WebCodecs API.
-* [ ] **Manual Garbage Collection:** Implement a custom `SourceBuffer` eviction loop for aggressive memory management on extreme low-end mobile devices (<3GB RAM).
+* [x] **Buffer Management:** Evict played data, reduce read-ahead under quota pressure, and retry pending segments while playback frees space. A playback watchdog recovers small timestamp gaps and buffered decoder stalls.
+
+## Playback Regression Checks
+
+Run `node --test scripts/test-playback.mjs` with Node.js. These checks use simulated media events to cover startup alignment, playback stalls, discontinuous buffering, quota recovery, and cancellation during seeking or destruction. Verify playback on the affected browser/device as well; the checks do not exercise a browser decoder.
 
 ## Build Instructions
 
