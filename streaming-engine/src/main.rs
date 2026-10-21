@@ -1362,12 +1362,13 @@ impl Demuxer {
             if data.is_empty() { return Ok(()); }
             let size = data.len() as u32;
             let pts = abs_pts_ms * 90;
-            if self.base_decode_time > 0 {
-                let gap = pts as i64 - self.base_decode_time as i64;
-                if gap > 45000 {
-                    self.base_decode_time = pts - self.frame_duration;
-                }
-            } else {
+            // Matroska block timestamps are presentation times, in decode
+            // order. A future reference frame can be many frames ahead of DTS
+            // (especially HEVC with deep B-frame reordering). It is not a
+            // decode discontinuity. trun carries durations, not per-sample
+            // DTS: jumping this clock inside a run makes every subsequent
+            // composition offset refer to a different clock than the browser.
+            if self.base_decode_time == 0 {
                 self.base_decode_time = pts;
             }
 
@@ -2680,6 +2681,45 @@ mod parse_chunk_tests {
                 .map(|packet| (packet.trim_start, packet.trim_end)).collect();
             assert_eq!(trims, if padding_ns < 0 { vec![(960, 0), (480, 0), (0, 0)] }
                 else { vec![(0, 0), (0, 480), (0, 960)] });
+        }
+    }
+
+    #[test]
+    fn reordered_video_keeps_the_decode_clock_encoded_by_trun() {
+        // Deep HEVC reorder: a reference frame is >500 ms ahead of DTS.
+        // Validate the timestamps reconstructed from the actual MP4 bytes,
+        // not just the in-memory Frame values.
+        for start_ms in [0u64, 60_000] {
+            let mut demuxer = Demuxer::new(1, 0, 0, 0, 0.0, String::new());
+            demuxer.needs_transcode = false;
+            demuxer.current_cluster_time = start_ms;
+            let order = [0i16, 667, 334, 42, 83, 125, 167, 209, 250, 292];
+            let mut next_dts = start_ms * 90;
+            for batch in order.chunks(5) {
+                for &time in batch {
+                    let mut block = vec![0x81];
+                    block.extend_from_slice(&time.to_be_bytes());
+                    block.extend_from_slice(&[0x80, 1]);
+                    demuxer.stage_media_block(&block, time == 0, 0).unwrap();
+                }
+                let segment = demuxer.get_mp4_segment();
+                let tfdt = segment.windows(4).position(|t| t == b"tfdt").unwrap();
+                let mut dts = u64::from_be_bytes(segment[tfdt + 8..tfdt + 16].try_into().unwrap());
+                assert_eq!(dts, next_dts);
+                let trun = segment.windows(4).position(|t| t == b"trun").unwrap();
+                for (index, &time) in batch.iter().enumerate() {
+                    let sample = trun + 16 + index * 16;
+                    let duration = u32::from_be_bytes(segment[sample..sample + 4].try_into().unwrap());
+                    let offset = i32::from_be_bytes(segment[sample + 12..sample + 16].try_into().unwrap());
+                    assert_eq!(dts as i64 + offset as i64, (start_ms as i64 + time as i64) * 90);
+                    dts += duration as u64;
+                }
+                next_dts = dts;
+            }
+            demuxer.reset();
+            demuxer.current_cluster_time = 90_000;
+            demuxer.stage_media_block(&[0x81, 0, 0, 0x80, 1], true, 0).unwrap();
+            assert_eq!(demuxer.staged_video_frames[0].dts, 90_000 * 90);
         }
     }
 

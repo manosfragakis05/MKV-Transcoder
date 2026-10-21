@@ -28,11 +28,23 @@ Absolutely no backend server required. It works completely offline.
 
 * [ ] **Standard MP4 Multiplexing:** Rewrite the remuxer to build a master `moov` atom at the end of the file, allowing users to download the full, transcoded `.mp4` for offline hardware players (iPods, TVs).
 * [ ] **Dynamic Audio Resampling:** Compile `libswresample` into the WASM pipeline to support downsampling rare 96kHz/88.2kHz tracks to the standard 48kHz for the WebCodecs API.
-* [x] **Buffer Management:** Evict played data, reduce read-ahead under quota pressure, and retry pending segments while playback frees space. A playback watchdog recovers small timestamp gaps and buffered decoder stalls.
+* [x] **Buffer Management:** Count buffered media beyond gaps, evict played data at appended video keyframes, and reduce read-ahead under quota pressure. Keep the pending fragment and retry when playback frees space. Queue eviction with appends and cancel pending quota waits on seek or destruction.
 
 ## Playback Regression Checks
 
-Run `node --test scripts/test-playback.mjs` with Node.js. These checks use simulated media events to cover startup alignment, playback stalls, discontinuous buffering, quota recovery, and cancellation during seeking or destruction. Verify playback on the affected browser/device as well; the checks do not exercise a browser decoder.
+Run `node --test scripts/test-playback.mjs` with Node.js. These checks use simulated media events to cover discontinuous buffering, serialized/keyframe-aware eviction, quota recovery, and cancellation during seeking or destruction, without automatic seeks. Verify playback on the affected browser/device as well; these checks do not exercise a browser decoder.
+
+Video decode timestamps must remain continuous within each MP4 `trun`. Matroska timestamps are presentation times and may jump ahead in decode order with deep HEVC B-frame reordering. Treating that as a decode-clock discontinuity corrupts the MP4 composition offsets and can stall playback even with plenty of buffered data. The Rust regression test reconstructs timestamps from emitted MP4 bytes across fragment boundaries and after a reset.
+
+To run the Rust suite with the installed Emscripten/FFmpeg toolchain, activate Emscripten, set `MKV_ENGINE_TEST=1` in the environment, then run from `streaming-engine`:
+
+```text
+cargo test --offline --release --target wasm32-unknown-emscripten --no-run
+```
+
+Pass the generated `target/wasm32-unknown-emscripten/release/deps/streaming_engine-<hash>.js` path to `node ../scripts/test-engine.mjs`. The test entry point must be exported; loading a modularized Emscripten test module without `_main` does not run its tests.
+
+Unset `MKV_ENGINE_TEST` before rebuilding the production module with `cargo build --offline --release --target wasm32-unknown-emscripten`. Deploy `mkv_lib.js` together with the rebuilt `streaming-engine.js` and `streaming_engine.wasm` from `streaming-engine/target/wasm32-unknown-emscripten/release/` (the runtime import path). The checked-in `pkg` directory and older source-distribution archives are separate artifacts.
 
 ## Build Instructions
 

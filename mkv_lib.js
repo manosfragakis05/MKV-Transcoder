@@ -70,6 +70,45 @@ const SEGMENT_VIDEO_FRAMES = 30;
 const SEGMENT_DURATION_MS = 1000;
 const SEGMENT_MEDIA_BYTES = 4 * 1024 * 1024;
 
+// Read random-access timestamps from OUR generated video traf (90 kHz,
+// version-1 tfdt/trun with explicit duration/size/flags/composition offset).
+// MKV cues can refer to other tracks; only successfully appended video RAPs
+// are suitable eviction boundaries.
+function videoKeyframes(data) {
+    const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+    const boxes = function* (start, end) {
+        for (let p = start; p + 8 <= end;) {
+            const size = view.getUint32(p);
+            if (size < 8 || p + size > end) return;
+            yield { type: view.getUint32(p + 4), start: p + 8, end: p + size };
+            p += size;
+        }
+    };
+    const keys = [];
+    for (const moof of boxes(0, data.length)) {
+        if (moof.type !== 0x6d6f6f66) continue;
+        for (const traf of boxes(moof.start, moof.end)) {
+            if (traf.type !== 0x74726166) continue;
+            const children = [...boxes(traf.start, traf.end)];
+            const tfhd = children.find(b => b.type === 0x74666864);
+            const tfdt = children.find(b => b.type === 0x74666474);
+            if (!tfhd || !tfdt || view.getUint32(tfhd.start + 4) !== 1) continue;
+            let dts = Number(view.getBigUint64(tfdt.start + 4));
+            for (const run of children.filter(b => b.type === 0x7472756e)) {
+                if (view.getUint32(run.start) !== 0x01000f01) continue;
+                const count = view.getUint32(run.start + 4);
+                for (let i = 0, p = run.start + 12; i < count && p + 16 <= run.end; i++, p += 16) {
+                    const pts = dts + view.getInt32(p + 12);
+                    if (!(view.getUint32(p + 8) & 0x10000))
+                        keys.push({ time: pts / 90000, cutoff: Math.min(dts, pts) / 90000 });
+                    dts += view.getUint32(p);
+                }
+            }
+        }
+    }
+    return keys;
+}
+
 class FetchWatchdog {
     constructor(timeoutMs, externalSignal) {
         this.controller = new AbortController();
@@ -514,6 +553,9 @@ class CoreEngine {
         this._eof = false;
         this._streamError = null;
         this._lastEviction = 0;
+        this._videoKeyframes = [];
+        this._bufferTarget = STREAM_BUFFER_TARGET_SECONDS;
+        this._bufferWaiters = new Set();
         this._performanceStats = { parseCalls: 0, parsedBytes: 0, parseMs: 0,
             maxParseMs: 0, parseYields: 0, segments: 0, segmentBytes: 0, maxSegmentBytes: 0 };
     }
@@ -1038,6 +1080,8 @@ class CoreEngine {
             this._sourceStartTime = resumeTime;
             this._eof = false;
             this._streamError = null;
+            this._videoKeyframes = [];
+            this._lastEviction = 0;
             this.mediaSource = new MSE();
             this._sourceOpenHandler = () => this._onSourceOpen();
             this.mediaSource.addEventListener('sourceopen', this._sourceOpenHandler);
@@ -1128,6 +1172,13 @@ class CoreEngine {
         return 0;
     }
 
+    _bufferedReadAhead() {
+        // A gap at the playhead does not mean later buffered media is free.
+        // Keep the contiguous query above for seek decisions only.
+        const ranges = this.sourceBuffer?.buffered;
+        return ranges?.length ? Math.max(0, ranges.end(ranges.length - 1) - (this.video?.currentTime || 0)) : 0;
+    }
+
     _alignStartupPosition() {
         const video = this.video;
         if (!video || video.currentTime > 1 || this.isSeeking || this._destroying) return false;
@@ -1145,6 +1196,7 @@ class CoreEngine {
 
     async _stopStream() {
         ++this.currentStreamId;
+        for (const wake of this._bufferWaiters) wake();
         this.abortController?.abort();
         await this._streamPromise;
         this.isFetching = false;
@@ -1158,7 +1210,7 @@ class CoreEngine {
             !this.sourceBuffer || !this.sourceInput || this.mediaSource?.readyState === 'closed')
             return Promise.resolve();
         if (!this.isRecording && this.currentOffset < this.sourceInput.size &&
-            this._bufferedAhead() > STREAM_BUFFER_RESUME_SECONDS)
+            this._bufferedReadAhead() > Math.min(STREAM_BUFFER_RESUME_SECONDS, this._bufferTarget / 2))
             return Promise.resolve();
         const id = this.currentStreamId;
         this.isFetching = true;
@@ -1191,8 +1243,8 @@ class CoreEngine {
                 await this._completeInput(id);
                 return;
             }
-            const ahead = this._bufferedAhead();
-            if (!this.isRecording && ahead >= STREAM_BUFFER_TARGET_SECONDS) return;
+            const ahead = this._bufferedReadAhead();
+            if (!this.isRecording && ahead >= this._bufferTarget) return;
             const start = this.currentOffset;
             const end = Math.min(this._getOptimalChunkBoundary(start, ahead), this.sourceInput.size);
             if (!(end > start)) throw new Error('Input range made no progress.');
@@ -1226,7 +1278,7 @@ class CoreEngine {
                         if (this.demuxer.should_emit_segment()) {
                             await this._emitSegment(id);
                             if (id !== this.currentStreamId) return;
-                            if (!this.isRecording && this._bufferedAhead() >= STREAM_BUFFER_TARGET_SECONDS) return;
+                            if (!this.isRecording && this._bufferedReadAhead() >= this._bufferTarget) return;
                         }
                         if (this.isRecording && this.onDownloadProgress && Number.isFinite(this.sourceInput.size)) {
                             const progress = Math.min(99, Math.floor(this.currentOffset / this.sourceInput.size * 100));
@@ -1426,6 +1478,7 @@ class CoreEngine {
             this.currentOffset = this._audioSeekOffset(this.video.currentTime);
             this.demuxer.reset();
             this._lastEviction = 0;
+            this._videoKeyframes = [];
             if (this.needsAudioTranscode) await this._bootAudioEncoder(this.audioTrack);
         } catch (error) {
             this._reportError(error, 'Seek failed:');
@@ -1475,6 +1528,7 @@ class CoreEngine {
             if (this._destroying || id !== this.currentStreamId) return;
             this.currentOffset = this._audioSeekOffset(time);
             this._lastEviction = 0;
+            this._videoKeyframes = [];
         } catch (error) {
             this._reportError(error, 'Audio track change failed:');
             throw error;
@@ -1533,32 +1587,93 @@ class CoreEngine {
         return task;
     }
 
-    _appendToBuffer(data, id = this.currentStreamId) {
-        return this._queueBufferOperation(buffer => {
-            if (this.video?.error) {
-                this._onPlaybackError();
-                throw this._streamError || new Error('The media element has failed.');
-            }
-            try { buffer.appendBuffer(data); }
-            catch (error) {
+    async _appendToBuffer(data, id = this.currentStreamId) {
+        const sourceBuffer = this.sourceBuffer;
+        const keys = videoKeyframes(data);
+        while (id === this.currentStreamId && sourceBuffer === this.sourceBuffer && !this._destroying) {
+            try {
+                await this._queueBufferOperation(buffer => {
+                    if (this.video?.error) {
+                        this._onPlaybackError();
+                        throw this._streamError || new Error('The media element has failed.');
+                    }
+                    buffer.appendBuffer(data);
+                }, id);
+                if (id === this.currentStreamId && sourceBuffer === this.sourceBuffer)
+                    this._videoKeyframes.push(...keys);
+                return;
+            } catch (error) {
+                if (id !== this.currentStreamId || this._destroying) return;
                 if (this.video?.error) this._onPlaybackError();
-                throw this._streamError || error;
+                if (this._streamError || error.name !== 'QuotaExceededError') throw this._streamError || error;
+                this._bufferTarget = Math.max(2, Math.min(this._bufferTarget / 2, this._bufferedReadAhead() / 2));
+                // Keep this exact fragment pending. Retrying it must neither
+                // advance the parser nor hold the SourceBuffer operation queue.
+                if (!await this._runGarbageCollector(true))
+                    await this._waitForBufferSpace(id, sourceBuffer);
             }
-        }, id);
+        }
     }
 
-    async _runGarbageCollector() {
-        if (this._gcPending || this.isSeeking || this.isRecording || this._destroying || !this.sourceBuffer) return;
-        const cutoff = (this.video?.currentTime || 0) - 30;
-        if (cutoff < this._lastEviction + 5) return;
-        const ranges = this.sourceBuffer.buffered;
-        if (!ranges.length || ranges.start(0) >= cutoff) return;
-        this._gcPending = true;
-        try {
-            await this._queueBufferOperation(buffer => buffer.remove(0, cutoff));
+    _waitForBufferSpace(id, buffer) {
+        const time = this.video?.currentTime || 0;
+        const source = this.mediaSource;
+        const snapshot = () => Array.from({ length: buffer.buffered.length }, (_, i) =>
+            `${buffer.buffered.start(i)}:${buffer.buffered.end(i)}`).join(',');
+        const ranges = snapshot();
+        return new Promise(resolve => {
+            const done = () => {
+                clearInterval(timer);
+                this.video?.removeEventListener('timeupdate', check);
+                source?.removeEventListener('sourceclose', done);
+                this._bufferWaiters.delete(done);
+                resolve();
+            };
+            const check = () => {
+                if (id !== this.currentStreamId || this._destroying || buffer !== this.sourceBuffer ||
+                    source.readyState === 'closed' || this.video?.error ||
+                    Math.abs((this.video?.currentTime || 0) - time) >= 0.25 || snapshot() !== ranges) done();
+            };
+            const timer = setInterval(check, 250);
+            this._bufferWaiters.add(done);
+            this.video?.addEventListener('timeupdate', check);
+            source?.addEventListener('sourceclose', done, { once: true });
+            check();
+        });
+    }
+
+    _runGarbageCollector(underPressure = false) {
+        if (this._gcPending) return this._gcPending;
+        if (this.isSeeking || this.isRecording || this._destroying || !this.sourceBuffer) return Promise.resolve(false);
+        const id = this.currentStreamId;
+        let cutoff = 0;
+        const task = this._queueBufferOperation(buffer => {
+            // Re-read the playhead and ranges AFTER earlier appends/removes.
+            // remove() may extend to the next RAP, so retain a known keyframe
+            // behind the playhead rather than cutting at an arbitrary time.
+            const before = (this.video?.currentTime || 0) - (underPressure ? 5 : 30);
+            const ranges = buffer.buffered;
+            for (const key of this._videoKeyframes) {
+                if (key.time > before || key.cutoff <= cutoff) continue;
+                for (let i = 0; i < ranges.length; i++) {
+                    if (ranges.start(i) <= key.time && key.time < ranges.end(i)) {
+                        cutoff = key.cutoff;
+                        break;
+                    }
+                }
+            }
+            if (cutoff <= this._lastEviction || (!underPressure && cutoff < this._lastEviction + 5) ||
+                !ranges.length || ranges.start(0) >= cutoff) { cutoff = 0; return; }
+            buffer.remove(0, cutoff);
+        }, id).then(() => {
+            if (!cutoff || id !== this.currentStreamId) return false;
             this._lastEviction = cutoff;
-        } catch (error) { console.warn('Buffer eviction failed:', error); }
-        finally { this._gcPending = false; }
+            this._videoKeyframes = this._videoKeyframes.filter(key => key.cutoff >= cutoff);
+            return true;
+        }).catch(error => { console.warn('Buffer eviction failed:', error); return false; })
+            .finally(() => { if (this._gcPending === task) this._gcPending = null; });
+        this._gcPending = task;
+        return task;
     }
 
     destroy() {

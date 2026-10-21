@@ -36,4 +36,12 @@ fn main() {
     println!("cargo:rustc-link-arg=-O3");
 
     println!("cargo:rustc-link-arg=-sWASM_BIGINT=1");
+
+    // The library export list above otherwise strips Rust's test harness.
+    // Opt in only for a test build; production remains an initialized library.
+    println!("cargo:rerun-if-env-changed=MKV_ENGINE_TEST");
+    if std::env::var_os("MKV_ENGINE_TEST").is_some() {
+        println!("cargo:rustc-link-arg=-sEXPORTED_FUNCTIONS=['_main']");
+        println!("cargo:rustc-link-arg=-sEXIT_RUNTIME=1");
+    }
 }
