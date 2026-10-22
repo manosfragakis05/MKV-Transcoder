@@ -18,7 +18,8 @@ FFMPEG_ARGS = [
     "--ranlib=emranlib", "--disable-programs", "--disable-doc",
     "--disable-debug", "--disable-network", "--disable-autodetect",
     "--disable-asm", "--disable-everything", "--enable-swresample",
-    "--enable-decoder=ac3,eac3,truehd,dts,flac,opus,vorbis,aac,mp3,alac",
+    # FFmpeg names its DTS decoder "dca" ("dts" silently leaves it disabled).
+    "--enable-decoder=ac3,eac3,truehd,dca,flac,opus,vorbis,aac,mp3,alac",
     "--enable-parser=ac3,dca,flac,opus,vorbis,aac,mpegaudio",
     "--extra-cflags=-O3 -msimd128 -flto",
     "--extra-cxxflags=-O3 -msimd128 -flto",
@@ -108,8 +109,8 @@ def main():
     for relative in ("libavcodec/libavcodec.a", "libswresample/libswresample.a", "libavutil/libavutil.a"):
         if not (ffmpeg / relative).is_file():
             raise SystemExit(f"Missing rebuilt FFmpeg archive: {relative}")
-    # The original build.rs does not watch .a files. Always relink the engine,
-    # including when a recipient has replaced FFmpeg with modified libraries.
+    # Always start a clean engine build for the source distribution, including
+    # when a recipient has replaced FFmpeg with modified libraries.
     run([cargo, "clean", "--package", "streaming-engine", "--target", TARGET], engine, env)
     run([cargo, "build", "--frozen", "--release", "--target", TARGET], engine, env)
     built = work / "cargo-target" / TARGET / "release"

@@ -52,6 +52,8 @@ To build this project from source, you will need Rust, `wasm-pack`, and Emscript
 
 **Note on FFmpeg:** This repository does *not* include the FFmpeg C-source code. To compile the decoder, you must download the FFmpeg source, compile it to WebAssembly using Emscripten, and place the resulting static libraries (`.a`) and headers in the `c_src/ffmpeg_src/` directory before running `cargo build`.
 
+For DTS audio, enable FFmpeg's `dca` decoder (`--enable-decoder=dca`) and parser (`--enable-parser=dca`). The decoder is not named `dts`; that configure option leaves DTS decoding disabled. Rust recognizes Matroska `A_DTS` tracks and routes them through FFmpeg to PCM, then the browser's existing AAC encoder. Rebuild FFmpeg and the Rust WASM engine together after changing the decoder configuration.
+
 ## License & Acknowledgements
 
 This project's custom Rust and JavaScript codebase is open-source. 

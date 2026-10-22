@@ -362,6 +362,7 @@ pub extern "C" fn get_mkv_info_fast_json(ptr: *const u8, len: usize) -> *mut c_c
         } else if codec == "A_TRUEHD" {
             "truehd".to_string()
         } else if codec == "A_DTS" {
+            // Decoded by FFmpeg's dca decoder, then encoded to AAC in JS.
             "dts".to_string()
         } else if codec == "A_FLAC" {
             "flac".to_string()
@@ -2302,13 +2303,38 @@ mod parse_chunk_tests {
         let mut audio = element(0xD7, &[2]);
         audio.extend(element(0x83, &[2]));
         audio.extend(ebml_element(&[0x86], codec));
-        audio.extend(ebml_element(&[0x63, 0xA2], private));
+        if !private.is_empty() {
+            audio.extend(ebml_element(&[0x63, 0xA2], private));
+        }
         let mut tracks = ebml_element(&[0xAE], &video);
         tracks.extend(ebml_element(&[0xAE], &audio));
         let mut bytes = ebml_element(&[0x1A, 0x45, 0xDF, 0xA3], &[]);
         bytes.extend_from_slice(&[0x18, 0x53, 0x80, 0x67, 0xff]);
         bytes.extend(ebml_element(&[0x16, 0x54, 0xAE, 0x6B], &tracks));
         bytes
+    }
+
+    #[test]
+    fn dts_initializes_decoder_and_uses_aac_output() {
+        let header = header_with_audio(b"A_DTS", &[]);
+        let info = get_mkv_info_fast_json(header.as_ptr(), header.len());
+        let metadata: serde_json::Value = unsafe {
+            serde_json::from_str(CStr::from_ptr(info).to_str().unwrap()).unwrap()
+        };
+        free_string(info);
+        let audio = metadata["tracks"].as_array().unwrap().iter()
+            .find(|track| track["codec_id"] == "A_DTS").unwrap();
+        assert_eq!(audio["codec_string"], "dts");
+        assert_eq!(audio["native_mp4"], false);
+
+        let mut demuxer = Demuxer::new(1, 2, 1920, 1080, 0.0, "V_MPEG4/ISO/AVC".into());
+        assert!(demuxer.needs_transcode);
+        // This calls the actual linked FFmpeg decoder: it fails when dca is
+        // omitted from the build, even though Rust recognizes the codec ID.
+        let init = demuxer.init(&header).unwrap();
+        assert_eq!(demuxer.audio_codec_id, "A_DTS");
+        assert!(init.windows(4).any(|tag| tag == b"mp4a"));
+        assert!(init.windows(4).any(|tag| tag == b"esds"));
     }
 
     #[test]

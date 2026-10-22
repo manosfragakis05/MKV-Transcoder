@@ -3,6 +3,9 @@ fn main() {
 
     println!("cargo:rerun-if-changed=c_src/decoder.c");
     println!("cargo:rerun-if-changed=c_src/ffmpeg_src/config.h");
+    println!("cargo:rerun-if-changed=c_src/ffmpeg_src/libavcodec/libavcodec.a");
+    println!("cargo:rerun-if-changed=c_src/ffmpeg_src/libavutil/libavutil.a");
+    println!("cargo:rerun-if-changed=c_src/ffmpeg_src/libswresample/libswresample.a");
 
     // Tell the rust compiler where to find the static libraries
     println!("cargo:rustc-link-search=native={}/libavcodec", ffmpeg_dir);

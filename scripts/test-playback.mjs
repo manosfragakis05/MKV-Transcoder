@@ -15,6 +15,25 @@ const ranges = entries => ({ length: entries.length,
     start: i => entries[i][0], end: i => entries[i][1] });
 const turn = () => new Promise(resolve => setImmediate(resolve));
 
+test('DTS audio selects the AAC transcoding pipeline', async () => {
+    const engine = new CoreEngine();
+    const video = { codec_string: 'avc1.42001e' };
+    const audio = { track_number: 2, codec_id: 'A_DTS', codec_string: 'dts',
+        native_mp4: false, sample_rate: 48000, channels: 6 };
+    let transcodeMode;
+    let encoderTrack;
+    engine.demuxer = { setTranscodeMode: value => { transcodeMode = value; } };
+    engine._bootAudioEncoder = async track => { encoderTrack = track; };
+    engine.log = () => {};
+    await engine._configureAudioPipeline(video, audio);
+    assert.equal(engine.needsAudioTranscode, true);
+    assert.equal(transcodeMode, true);
+    assert.equal(encoderTrack, audio);
+    engine.videoTrack = video;
+    engine.audioTrack = audio;
+    assert.match(engine._outputMime(), /mp4a\.40\.2/);
+});
+
 function fixture(entries = [[0, 60]], time = 40) {
     const engine = new CoreEngine();
     const video = new EventTarget();
