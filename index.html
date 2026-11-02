@@ -9,7 +9,7 @@
         // Eruda installs fetch hooks when loaded, even without its Network tab.
         // Its response clones read binary media as text and reject on cancellation.
         window.fetch = streamingFetch;
-        window.eruda?.init({ tool: ['console', 'info'] });
+        window.eruda?.init({ tool: ['console', 'info', 'network'] });
     </script>
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>MKV Browser Transcoder</title>
@@ -72,6 +72,46 @@
 
         button:hover:not(:disabled) {
             background: #0056b3;
+        }
+
+        .support-settings {
+            margin-top: 1rem;
+            text-align: left;
+        }
+
+        .support-fields {
+            display: grid;
+            grid-template-columns: repeat(2, minmax(0, 1fr));
+            gap: 10px;
+            margin-top: 12px;
+        }
+
+        .support-fields label {
+            font-size: 0.85rem;
+        }
+
+        .support-fields input {
+            box-sizing: border-box;
+            width: 100%;
+            margin-top: 4px;
+            padding: 8px;
+            border: 1px solid #666;
+            border-radius: 4px;
+            background: #121212;
+            color: white;
+        }
+
+        .support-codec { grid-column: 1 / -1; }
+
+        #supportResults {
+            white-space: pre-wrap;
+            overflow-wrap: anywhere;
+            text-align: left;
+            font-size: 0.85rem;
+            background: #121212;
+            padding: 12px;
+            border-radius: 6px;
+            user-select: text;
         }
 
         progress {
@@ -143,6 +183,23 @@
             style="width: 100%; padding: 10px; margin: 1.5rem 0; background: #2a2a2a; border: 1px solid #444; color: white; border-radius: 6px;">
         <button id="startBtn">Start Player</button>
 
+        <details class="support-settings">
+            <summary>Video support check settings</summary>
+            <p id="supportSource">Default test: HEVC Main 10. Start Player to use your file's video settings, even if playback is rejected.</p>
+            <div class="support-fields">
+                <label class="support-codec">Codec
+                    <input id="supportCodec" value="hvc1.2.4.L120.90" spellcheck="false" autocapitalize="off">
+                </label>
+                <label>Width (pixels)<input id="supportWidth" type="number" min="1" step="1" value="1920"></label>
+                <label>Height (pixels)<input id="supportHeight" type="number" min="1" step="1" value="1080"></label>
+                <label>Frame rate (fps)<input id="supportFps" type="number" min="0.001" step="any" value="30"></label>
+                <label>Video bitrate (Mbps)<input id="supportBitrate" type="number" min="0.001" step="any" value="8"></label>
+            </div>
+            <p>Frame rate defaults to 30 if unavailable. Bitrate is a manual estimate; adjust it to match your video.</p>
+        </details>
+        <button id="checkSupportBtn" type="button">Check video support</button>
+        <pre id="supportResults" role="status" aria-live="polite" hidden></pre>
+
         <progress id="progressBar" value="0" max="100"></progress>
         <div id="statusText">Awaiting file...</div>
 
@@ -174,10 +231,85 @@
         let player = new MKVPlayer(document.getElementById('videoPlayer'));
         let isStarting = false; // The UI Lock
         const statusText = document.getElementById('statusText');
+        const supportResults = document.getElementById('supportResults');
+        const useVideoSettings = track => {
+            if (!track) return;
+            document.getElementById('supportCodec').value = track.codec_string;
+            document.getElementById('supportWidth').value = track.width;
+            document.getElementById('supportHeight').value = track.height;
+            const fps = 1e9 / Number(track.default_duration);
+            document.getElementById('supportFps').value = Number.isFinite(fps) && fps > 0 ? Number(fps.toFixed(3)) : 30;
+            document.getElementById('supportSource').textContent = 'Using the last probed video. Bitrate is an estimate; adjust it below.';
+            supportResults.hidden = true;
+        };
         const showError = error => {
+            useVideoSettings(error.videoTrack);
             statusText.textContent = `Playback failed: ${error.message}`;
             console.error('Player failed:', error);
         };
+
+        document.getElementById('checkSupportBtn').addEventListener('click', async (event) => {
+            const button = event.currentTarget;
+            button.disabled = true;
+            supportResults.hidden = false;
+            supportResults.textContent = 'Checking this browser...';
+            try {
+                const codec = document.getElementById('supportCodec').value.trim();
+                const width = Number(document.getElementById('supportWidth').value);
+                const height = Number(document.getElementById('supportHeight').value);
+                const framerate = Number(document.getElementById('supportFps').value);
+                const bitrate = Math.round(Number(document.getElementById('supportBitrate').value) * 1e6);
+                if (!/^[a-zA-Z0-9.]+$/.test(codec) || !Number.isSafeInteger(width) || width < 1 ||
+                    !Number.isSafeInteger(height) || height < 1 || !Number.isFinite(framerate) || framerate <= 0 ||
+                    !Number.isSafeInteger(bitrate) || bitrate < 1) {
+                    throw new Error('Enter a codec, positive whole-pixel dimensions, frame rate, and bitrate in Video support check settings.');
+                }
+                const contentType = `video/mp4; codecs="${codec}"`;
+                const mse = window.ManagedMediaSource || window.MediaSource;
+                const lines = [
+                    `Codec: ${codec}`,
+                    `${width} x ${height}, ${framerate} fps, ${bitrate / 1e6} Mbps (manual bitrate)`,
+                    `Secure context: ${window.isSecureContext ? 'Yes' : 'No'}`,
+                    `Browser: ${navigator.userAgent}`,
+                ];
+                try {
+                    lines.push(`MSE isTypeSupported: ${mse?.isTypeSupported ? mse.isTypeSupported(contentType) : 'API unavailable'}`);
+                } catch (error) {
+                    lines.push(`MSE check error: ${error.message}`);
+                }
+                if (!navigator.mediaCapabilities?.decodingInfo) {
+                    lines.push('', 'decodingInfo() is unavailable in this browser/context. Try HTTPS and a current browser.');
+                    supportResults.textContent = lines.join('\n');
+                    return;
+                }
+                const variants = [
+                    { name: 'Codec only (HDR/color unspecified)', extra: {} },
+                    { name: 'SDR (BT.709)', extra: { colorGamut: 'srgb', transferFunction: 'srgb' } },
+                    { name: 'HDR10 (BT.2020 / PQ)', extra: { colorGamut: 'rec2020', transferFunction: 'pq', hdrMetadataType: 'smpteSt2086' } },
+                ];
+                for (const variant of variants) {
+                    const config = { type: 'media-source', video: { contentType, width, height, bitrate, framerate, ...variant.extra } };
+                    lines.push('', variant.name);
+                    try {
+                        const result = await navigator.mediaCapabilities.decodingInfo(config);
+                        const yesNo = value => value ? 'Yes' : 'No';
+                        lines.push(`  Supported: ${yesNo(result.supported)}`,
+                            `  Smooth: ${yesNo(result.smooth)}`,
+                            `  Power efficient: ${yesNo(result.powerEfficient)}`);
+                        console.log('Video support check:', config, result);
+                    } catch (error) {
+                        lines.push(`  Query failed: ${error.name}: ${error.message}`);
+                    }
+                    supportResults.textContent = lines.join('\n');
+                }
+                lines.push('', 'Browser predictions, not a playback test. SDR/HDR variants are comparisons, not detected file metadata. Older browsers may ignore optional color/HDR fields.');
+                supportResults.textContent = lines.join('\n');
+            } catch (error) {
+                supportResults.textContent = `Support check failed: ${error.message}`;
+            } finally {
+                button.disabled = false;
+            }
+        });
 
         document.getElementById('startBtn').addEventListener('click', async () => {
             if (isStarting) return;
@@ -213,6 +345,7 @@
                 player = new MKVPlayer(newVideo);
                 player.onError = showError;
                 await player.load(targetSource);
+                useVideoSettings(player.getVideoTrack());
 
                 newVideo.style.display = 'block';
                 document.getElementById('trackControls').style.display = 'block';

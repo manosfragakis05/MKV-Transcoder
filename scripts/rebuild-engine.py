@@ -121,11 +121,13 @@ def main():
         shutil.copy2(built / name, dist / name)
         hashes[name] = hashlib.sha256((dist / name).read_bytes()).hexdigest()
     shutil.copy2(root / "runtime/mkv_lib.js", dist / "mkv_lib.js")
-    # The browser wrapper's import targets the original repository layout.
+    # The browser wrapper's import targets the repository layout.
     # Keep its original copy in runtime/; offer a relocated copy for dist/.
     wrapper = (dist / "mkv_lib.js").read_text(encoding="utf-8-sig")
-    old = "./streaming-engine/target/wasm32-unknown-emscripten/release/streaming-engine.js"
-    if old not in wrapper:
+    imports = ("./runtime/streaming-engine.js",
+               "./streaming-engine/target/wasm32-unknown-emscripten/release/streaming-engine.js")
+    old = next((path for path in imports if path in wrapper), None)
+    if old is None:
         raise SystemExit("Unexpected wrapper import; update the distribution relocation step.")
     (dist / "mkv_lib.js").write_text(wrapper.replace(old, "./streaming-engine.js", 1), encoding="utf-8", newline="\n")
     shutil.copy2(root / "THIRD_PARTY_NOTICES.txt", dist / "THIRD_PARTY_NOTICES.txt")

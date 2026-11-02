@@ -1,4 +1,3 @@
-import initModule from './streaming-engine/target/wasm32-unknown-emscripten/release/streaming-engine.js';
 let wasm = null;
 let wasmLoading = null;
 let liveEngineCount = 0;
@@ -6,9 +5,11 @@ let liveEngineCount = 0;
 async function ensureWasm() {
     if (wasm) return wasm;
     if (!wasmLoading) {
-        wasmLoading = Promise.resolve(initModule()).then(module => {
+        wasmLoading = import('./runtime/streaming-engine.js').then(({ default: initModule }) => initModule()).then(module => {
             wasm = module;
             return module;
+        }).catch(error => {
+            throw new Error(`Could not load the player engine. Make sure runtime/streaming-engine.js and runtime/streaming_engine.wasm are uploaded together. ${error.message}`, { cause: error });
         }).finally(() => { wasmLoading = null; });
     }
     return wasmLoading;
@@ -816,7 +817,10 @@ class CoreEngine {
         }
 
         if (!isMseTypeSupported(`video/mp4; codecs="${videoTrack.codec_string}"`)) {
-            throw new Error(`This browser/device cannot play ${videoTrack.codec_string} video (${videoTrack.width}x${videoTrack.height}). Try a compatible H.264 file; this player does not convert video.`);
+            const error = new Error(`This browser/device cannot play ${videoTrack.codec_string} video (${videoTrack.width}x${videoTrack.height}). Try a compatible H.264 file; this player does not convert video.`);
+            // Keep probe details available to the UI after feed() cleans up.
+            error.videoTrack = videoTrack;
+            throw error;
         }
 
         this.audioTracks = this.mkvHeader.tracks.filter(t => t.track_type === "audio");
@@ -1855,6 +1859,7 @@ export class MKVPlayer {
     seek(timeInSeconds) { this.video.currentTime = timeInSeconds; }
     getAudioTracks() { return this.engine ? this.engine.audioTracks : []; }
     getSelectedAudioTrack() { return this.engine?.audioTrack || null; }
+    getVideoTrack() { return this.engine?.videoTrack || null; }
     getPerformanceStats() { return this.engine?.getPerformanceStats() || null; }
     setAudioTrack(trackNumber) { return this.engine?.switchAudioTrack(trackNumber); }
 
