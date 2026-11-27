@@ -78,10 +78,24 @@ function cleanSubtitleText(codec, rawText) {
     if (codec === "S_TEXT/ASS" || codec === "S_TEXT/SSA") {
         const parts = rawText.split(',');
         if (parts.length >= 9) {
-            let text = parts.slice(8).join(',');
-            text = text.replace(/\\N/gi, '\n');
-            text = text.replace(/\{[^}]+\}/g, '');
-            return text;
+            const text = parts.slice(8).join(',');
+            const segments = [];
+            let drawing = false;
+            let offset = 0;
+
+            for (const block of text.matchAll(/\{([^}]+)\}/g)) {
+                if (!drawing) segments.push(text.slice(offset, block.index));
+
+                // Drawing mode lasts until another \p tag or the end of this event.
+                // Match switches inside combined blocks without matching \pos or \pbo.
+                for (const tag of block[1].matchAll(/\\p\s*([+-]?\d+)/g)) {
+                    drawing = Number(tag[1]) > 0;
+                }
+                offset = block.index + block[0].length;
+            }
+
+            if (!drawing) segments.push(text.slice(offset));
+            return segments.join('').replace(/\\N/gi, '\n');
         }
     }
     // S_TEXT/UTF8 (SRT) comes through completely clean out of the box!
