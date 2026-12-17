@@ -1,21 +1,41 @@
-# Rust & Cargo Build Cache
+# Rust & Cargo build cache
 /streaming-engine/target/
-/streaming-engine/tests/parser/target/
 **/*.rs.bk
 
-# C & FFmpeg Source Code
+# Legacy wasm-pack output & FFmpeg source/build outputs
+/streaming-engine/pkg/
 /streaming-engine/c_src/ffmpeg_src/
+/streaming-engine/c_src/ffmpeg-wasm-lib/
 *.o
 *.a
 *.so
 *.dylib
+*.bc
 
-/streaming-engine/pkg/.gitignore
+# Rebuild script work/output dirs
+/.build/
+/dist/
 
+# Large release snapshots (if moved to GitHub Releases)
+/source-distribution/*.zip
+/source-distribution/*.zip.sha256
+
+# Local toolchain & Python cache
+emsdk/
+__pycache__/
+*.py[cod]
+
+# Test media files
 *.mkv
 *.mp4
 *.webm
 *.avi
 
+# OS / editor clutter & logs
 .DS_Store
 Thumbs.db
+Desktop.ini
+.vscode/
+*.log
+*.swp
+*~
