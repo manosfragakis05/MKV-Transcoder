@@ -173,7 +173,7 @@ export async function detectContainer(url) {
 async function ensureWasm() {
     if (wasm) return wasm;
     if (!wasmLoading) {
-        wasmLoading = import('./streaming-engine.js').then(({ default: initModule }) => initModule()).then(module => {
+        wasmLoading = import('./runtime/streaming-engine.js').then(({ default: initModule }) => initModule()).then(module => {
             wasm = module;
             return module;
         }).catch(error => {

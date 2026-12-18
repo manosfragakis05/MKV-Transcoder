@@ -187,9 +187,9 @@ static int append_frame(int written) {
                                      frame->format, frame->sample_rate, 0, NULL);
         if (ret < 0) return ret;
         ret = swr_init(swr);
-        if (ret < 0) return ret;
+        if (ret < 0) { swr_free(&swr); return ret; }
         ret = av_channel_layout_copy(&input_layout, &frame->ch_layout);
-        if (ret < 0) return ret;
+        if (ret < 0) { swr_free(&swr); return ret; }
         input_rate = frame->sample_rate;
         input_format = frame->format;
     }

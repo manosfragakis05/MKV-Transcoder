@@ -813,12 +813,52 @@ impl Demuxer {
     }
 
     pub fn init(&mut self, chunk: &[u8]) -> Result<Vec<u8>, String> {
-        self.buffer.extend_from_slice(chunk);
-        let iterator = WebmIterator::new(&self.buffer[..], &[]);
-        let mut t_num = 0;
-        let mut t_dur_ns = 0;
+        #[derive(Default)]
+        struct PendingTrack {
+            num: u64,
+            dur_ns: u64,
+            codec: Option<String>,
+            private: Option<Vec<u8>>,
+            sample_rate: Option<u32>,
+            channels: Option<u16>,
+            delay: Option<u64>,
+            preroll: Option<u64>,
+        }
 
-        let mut audio_codec = String::new();
+        fn commit_track(track: PendingTrack, demuxer: &mut Demuxer, audio_delay: &mut Option<u64>) {
+            if track.num == demuxer.video_track_id {
+                if track.dur_ns > 0 {
+                    demuxer.frame_duration = (track.dur_ns * 90000) / 1_000_000_000;
+                }
+                if let Some(private) = track.private {
+                    demuxer.codec_private = private;
+                }
+            } else if track.num == demuxer.audio_track_id {
+                if let Some(codec) = track.codec {
+                    demuxer.audio_codec_id = codec;
+                }
+                if let Some(private) = track.private {
+                    demuxer.audio_private = private;
+                }
+                if let Some(rate) = track.sample_rate {
+                    demuxer.audio_sample_rate = rate;
+                }
+                if let Some(ch) = track.channels {
+                    demuxer.audio_channels = ch;
+                }
+                if let Some(delay) = track.delay {
+                    *audio_delay = Some(delay);
+                }
+                if let Some(preroll) = track.preroll {
+                    demuxer.audio_seek_preroll_ns = preroll;
+                }
+            }
+        }
+
+        self.buffer.extend_from_slice(chunk);
+        let header_bytes = std::mem::take(&mut self.buffer);
+        let iterator = WebmIterator::new(&header_bytes[..], &[]);
+        let mut current = PendingTrack::default();
         let mut audio_delay = None;
 
         for element in iterator {
@@ -828,48 +868,22 @@ impl Demuxer {
             match element {
                 Ok(MatroskaSpec::TimestampScale(scale)) => self.timestamp_scale = scale,
                 Ok(MatroskaSpec::TrackEntry(_)) => {
-                    if t_num == self.video_track_id && t_dur_ns > 0 {
-                        self.frame_duration = (t_dur_ns * 90000) / 1_000_000_000;
-                    }
-                    t_num = 0;
-                    t_dur_ns = 0;
+                    commit_track(std::mem::take(&mut current), self, &mut audio_delay);
                 }
-                Ok(MatroskaSpec::TrackNumber(num)) => t_num = num,
-
-                Ok(MatroskaSpec::CodecID(id)) => {
-                    if t_num == self.audio_track_id {
-                        audio_codec = id.clone();
-                        self.audio_codec_id = id;
-                    }
-                }
-
-                Ok(MatroskaSpec::CodecPrivate(data)) => {
-                    if t_num == self.video_track_id {
-                        self.codec_private = data.clone();
-                    } else if t_num == self.audio_track_id {
-                        self.audio_private = data.clone();
-                    }
-                }
-                Ok(MatroskaSpec::DefaultDuration(d)) => t_dur_ns = d,
-                Ok(MatroskaSpec::SamplingFrequency(freq)) => {
-                    if t_num == self.audio_track_id {
-                        self.audio_sample_rate = freq as u32;
-                    }
-                }
-                Ok(MatroskaSpec::Channels(ch)) => {
-                    if t_num == self.audio_track_id {
-                        self.audio_channels = ch as u16;
-                    }
-                }
-                Ok(MatroskaSpec::CodecDelay(delay)) if t_num == self.audio_track_id => audio_delay = Some(delay),
-                Ok(MatroskaSpec::SeekPreRoll(preroll)) if t_num == self.audio_track_id => self.audio_seek_preroll_ns = preroll,
+                Ok(MatroskaSpec::TrackNumber(num)) => current.num = num,
+                Ok(MatroskaSpec::CodecID(id)) => current.codec = Some(id),
+                Ok(MatroskaSpec::CodecPrivate(data)) => current.private = Some(data),
+                Ok(MatroskaSpec::DefaultDuration(d)) => current.dur_ns = d,
+                Ok(MatroskaSpec::SamplingFrequency(freq)) => current.sample_rate = Some(freq as u32),
+                Ok(MatroskaSpec::Channels(ch)) => current.channels = Some(ch as u16),
+                Ok(MatroskaSpec::CodecDelay(delay)) => current.delay = Some(delay),
+                Ok(MatroskaSpec::SeekPreRoll(preroll)) => current.preroll = Some(preroll),
                 _ => {}
             }
         }
 
-        if t_num == self.video_track_id && t_dur_ns > 0 {
-            self.frame_duration = (t_dur_ns * 90000) / 1_000_000_000;
-        }
+        drop(header_bytes);
+        commit_track(current, self, &mut audio_delay);
 
         self.hevc_config = if self.codec_id == "V_MPEGH/ISO/HEVC" {
             Some(HevcConfig::parse(&self.codec_private)?)
@@ -895,7 +909,7 @@ impl Demuxer {
 
             // Pass the Matroska codec name; only C interprets FFmpeg enums.
             // The old E-AC-3 numeric value (86057) actually identified SIPR.
-            let codec_name = CString::new(audio_codec.as_str())
+            let codec_name = CString::new(self.audio_codec_id.as_str())
                 .map_err(|_| "Invalid audio codec name".to_string())?;
 
             let mut target_channels = if self.target_audio_channels > 0 {
@@ -905,8 +919,6 @@ impl Demuxer {
             };
 
             if target_channels > 6 {
-                target_channels = 6;
-            } else if target_channels == 7 {
                 target_channels = 6;
             }
 
@@ -926,7 +938,7 @@ impl Demuxer {
                              else { unsafe { CStr::from_ptr(detail_ptr) }.to_string_lossy().into_owned() };
                 return Err(format!(
                     "Audio decoder initialization failed for {}: {} (code {}, {} Hz, source channels {}, output channels {})",
-                    audio_codec, detail, result, self.audio_sample_rate,
+                    self.audio_codec_id, detail, result, self.audio_sample_rate,
                     self.audio_channels, target_channels
                 ));
             }
