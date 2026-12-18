@@ -2855,5 +2855,5 @@ pub extern "C" fn demuxer_append_aac(
 fn main() {}
 
 //source ~/emsdk/emsdk_env.sh
-//cd "/home/manos/Documents/Projects/MKV Transcoder/streaming-engine/c_src/ffmpeg_src"
-//cargo build --target wasm32-unknown-emscripten --release
+//cd "/home/manos/Documents/Projects/MKV Transcoder/streaming-engine"
+//cargo build --offline --release --target wasm32-unknown-emscripten

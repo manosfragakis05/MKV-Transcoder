@@ -7,7 +7,7 @@ import test from 'node:test';
 // decoder. Real browser playback is checked separately with the sample file.
 const source = (await readFile(new URL('../mkv_lib.js', import.meta.url), 'utf8'))
     .replace(/^import .*;\r?\n/, '').replace(/^export /gm, '');
-const { CoreEngine, videoKeyframes } = runInNewContext(source + '\n({ CoreEngine, videoKeyframes })', {
+const { CoreEngine, videoKeyframes, detectAudioEncoderSupport } = runInNewContext(source + '\n({ CoreEngine, videoKeyframes, detectAudioEncoderSupport })', {
     window: {}, console, setInterval, clearInterval, setTimeout, clearTimeout,
     AbortController, DOMException, DataView, Uint8Array,
 });
@@ -176,4 +176,31 @@ test('keyframe extraction uses signed composition offsets and the actual video t
     assert.equal(keys.length, 1);
     assert.equal(keys[0].time, 897000 / 90000);
     assert.equal(keys[0].cutoff, 897000 / 90000);
+});
+
+test('AudioEncoder codec probe reports unavailable and falls back cleanly on rejected configs', async () => {
+    const missing = await detectAudioEncoderSupport('avc1.4d401e');
+    assert.equal(missing.available, false);
+    assert.equal(missing.recommended, null);
+
+    const linuxStyle = runInNewContext(source + '\n({ detectAudioEncoderSupport })', {
+        window: {
+            MediaSource: { isTypeSupported: mime => !mime.includes('flac') && !mime.includes('mp3') },
+        },
+        isSecureContext: true,
+        AudioEncoder: class {
+            static async isConfigSupported(config) {
+                if (config.codec === 'mp4a.40.2') throw new DOMException('Unsupported', 'NotSupportedError');
+                return { supported: config.codec === 'opus' };
+            }
+        },
+        console, setInterval, clearInterval, setTimeout, clearTimeout,
+        AbortController, DOMException, DataView, Uint8Array,
+    });
+    const probe = await linuxStyle.detectAudioEncoderSupport('avc1.4d401e');
+    assert.equal(probe.available, true);
+    assert.equal(probe.codecs.aac.encoderSupported2ch, false);
+    assert.equal(probe.codecs.opus.encoderSupported2ch, true);
+    assert.equal(probe.codecs.opus.playableInMp4, true);
+    assert.equal(probe.recommended, 'opus');
 });

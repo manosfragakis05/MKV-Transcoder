@@ -197,7 +197,7 @@
             </div>
             <p>Frame rate defaults to 30 if unavailable. Bitrate is a manual estimate; adjust it to match your video.</p>
         </details>
-        <button id="checkSupportBtn" type="button">Check video support</button>
+        <button id="checkSupportBtn" type="button">Check video &amp; audio support</button>
         <pre id="supportResults" role="status" aria-live="polite" hidden></pre>
 
         <progress id="progressBar" value="0" max="100"></progress>
@@ -226,7 +226,7 @@
     </div>
 
     <script type="module">
-        import { MKVPlayer } from './mkv_lib.js';
+        import { MKVPlayer, detectAudioEncoderSupport } from './mkv_lib.js';
 
         let player = new MKVPlayer(document.getElementById('videoPlayer'));
         let isStarting = false; // The UI Lock
@@ -279,29 +279,47 @@
                 }
                 if (!navigator.mediaCapabilities?.decodingInfo) {
                     lines.push('', 'decodingInfo() is unavailable in this browser/context. Try HTTPS and a current browser.');
-                    supportResults.textContent = lines.join('\n');
-                    return;
-                }
-                const variants = [
-                    { name: 'Codec only (HDR/color unspecified)', extra: {} },
-                    { name: 'SDR (BT.709)', extra: { colorGamut: 'srgb', transferFunction: 'srgb' } },
-                    { name: 'HDR10 (BT.2020 / PQ)', extra: { colorGamut: 'rec2020', transferFunction: 'pq', hdrMetadataType: 'smpteSt2086' } },
-                ];
-                for (const variant of variants) {
-                    const config = { type: 'media-source', video: { contentType, width, height, bitrate, framerate, ...variant.extra } };
-                    lines.push('', variant.name);
-                    try {
-                        const result = await navigator.mediaCapabilities.decodingInfo(config);
-                        const yesNo = value => value ? 'Yes' : 'No';
-                        lines.push(`  Supported: ${yesNo(result.supported)}`,
-                            `  Smooth: ${yesNo(result.smooth)}`,
-                            `  Power efficient: ${yesNo(result.powerEfficient)}`);
-                        console.log('Video support check:', config, result);
-                    } catch (error) {
-                        lines.push(`  Query failed: ${error.name}: ${error.message}`);
+                } else {
+                    const variants = [
+                        { name: 'Codec only (HDR/color unspecified)', extra: {} },
+                        { name: 'SDR (BT.709)', extra: { colorGamut: 'srgb', transferFunction: 'srgb' } },
+                        { name: 'HDR10 (BT.2020 / PQ)', extra: { colorGamut: 'rec2020', transferFunction: 'pq', hdrMetadataType: 'smpteSt2086' } },
+                    ];
+                    for (const variant of variants) {
+                        const config = { type: 'media-source', video: { contentType, width, height, bitrate, framerate, ...variant.extra } };
+                        lines.push('', variant.name);
+                        try {
+                            const result = await navigator.mediaCapabilities.decodingInfo(config);
+                            const yesNo = value => value ? 'Yes' : 'No';
+                            lines.push(`  Supported: ${yesNo(result.supported)}`,
+                                `  Smooth: ${yesNo(result.smooth)}`,
+                                `  Power efficient: ${yesNo(result.powerEfficient)}`);
+                            console.log('Video support check:', config, result);
+                        } catch (error) {
+                            lines.push(`  Query failed: ${error.name}: ${error.message}`);
+                        }
+                        supportResults.textContent = lines.join('\n');
                     }
-                    supportResults.textContent = lines.join('\n');
                 }
+                const audioSupport = await detectAudioEncoderSupport(codec);
+                lines.push('', 'AudioEncoder & MSE audio support (48 kHz):');
+                lines.push(`  AudioEncoder API: ${audioSupport.available ? 'Available' : 'Unavailable'}`);
+                for (const id of ['aac', 'opus', 'flac', 'mp3']) {
+                    const entry = audioSupport.codecs[id];
+                    const enc2 = entry.encoderSupported2ch ? 'Yes' : 'No';
+                    const enc6 = id === 'mp3' ? 'N/A' : (entry.encoderSupported6ch ? 'Yes' : 'No');
+                    const vbr = entry.configs['2ch_vbr']?.supported ? 'VBR' : null;
+                    const cbr = entry.configs['2ch_cbr']?.supported ? 'CBR' : null;
+                    const modes = [vbr, cbr].filter(Boolean).join('/') || 'None';
+                    lines.push(
+                        `  ${entry.label} (${entry.encoderCodec}):`,
+                        `    Encode 2ch: ${enc2} (${modes}) | Encode 6ch: ${enc6}`,
+                        `    MSE video+audio MP4: ${entry.mseVideoMp4 ? 'Yes' : 'No'} | MSE audio-only MP4: ${entry.mseAudioMp4 ? 'Yes' : 'No'}`,
+                    );
+                }
+                lines.push(`  Usable MP4 transcode target: ${audioSupport.recommended ? audioSupport.codecs[audioSupport.recommended].label : 'None'}`);
+                console.log('Audio support check:', audioSupport);
+
                 lines.push('', 'Browser predictions, not a playback test. SDR/HDR variants are comparisons, not detected file metadata. Older browsers may ignore optional color/HDR fields.');
                 supportResults.textContent = lines.join('\n');
             } catch (error) {

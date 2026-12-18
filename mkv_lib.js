@@ -190,6 +190,81 @@ function isMseTypeSupported(mime) {
     catch (e) { return false; }
 }
 
+const TRANSCODE_CODEC_CANDIDATES = [
+    { id: 'aac', label: 'AAC', encoderCodec: 'mp4a.40.2', mseCodec: 'mp4a.40.2', bitrate2ch: 128000, bitrate6ch: 192000 },
+    { id: 'opus', label: 'Opus', encoderCodec: 'opus', mseCodec: 'opus', bitrate2ch: 128000, bitrate6ch: 192000 },
+    { id: 'flac', label: 'FLAC', encoderCodec: 'flac', mseCodec: 'flac', bitrate2ch: 0, bitrate6ch: 0 },
+    { id: 'mp3', label: 'MP3', encoderCodec: 'mp3', mseCodec: 'mp3', bitrate2ch: 192000, bitrate6ch: 0 },
+];
+
+async function probeAudioEncoderConfig(config) {
+    if (typeof AudioEncoder !== 'function' || typeof AudioEncoder.isConfigSupported !== 'function') {
+        return { supported: false, error: 'AudioEncoder API unavailable' };
+    }
+    try {
+        const support = await AudioEncoder.isConfigSupported(config);
+        return { supported: Boolean(support?.supported), config: support?.config || config, error: null };
+    } catch (error) {
+        return { supported: false, config, error: `${error?.name || 'Error'}: ${error?.message || error}` };
+    }
+}
+
+export async function detectAudioEncoderSupport(videoCodec = 'avc1.4d401e') {
+    const available = typeof AudioEncoder === 'function' && typeof AudioEncoder.isConfigSupported === 'function';
+    const secureContext = Boolean(globalThis.isSecureContext);
+    const codecs = {};
+
+    for (const candidate of TRANSCODE_CODEC_CANDIDATES) {
+        const profiles = [];
+        if (candidate.bitrate6ch > 0) {
+            profiles.push(
+                { key: '6ch_vbr', channels: 6, bitrate: candidate.bitrate6ch, bitrateMode: 'variable' },
+                { key: '6ch_cbr', channels: 6, bitrate: candidate.bitrate6ch, bitrateMode: 'constant' },
+            );
+        }
+        profiles.push(
+            { key: '2ch_vbr', channels: 2, ...(candidate.bitrate2ch ? { bitrate: candidate.bitrate2ch, bitrateMode: 'variable' } : {}) },
+            { key: '2ch_cbr', channels: 2, ...(candidate.bitrate2ch ? { bitrate: candidate.bitrate2ch, bitrateMode: 'constant' } : {}) },
+        );
+
+        const results = {};
+        if (available) {
+            for (const profile of profiles) {
+                const config = {
+                    codec: candidate.encoderCodec,
+                    sampleRate: 48000,
+                    numberOfChannels: profile.channels,
+                    ...(profile.bitrate ? { bitrate: profile.bitrate } : {}),
+                    ...(profile.bitrateMode ? { bitrateMode: profile.bitrateMode } : {}),
+                };
+                results[profile.key] = await probeAudioEncoderConfig(config);
+            }
+        }
+
+        const mseVideoMp4 = videoCodec
+            ? isMseTypeSupported(`video/mp4; codecs="${videoCodec}, ${candidate.mseCodec}"`)
+            : null;
+        const mseAudioMp4 = isMseTypeSupported(`audio/mp4; codecs="${candidate.mseCodec}"`);
+        const encoderSupported2ch = Boolean(results['2ch_vbr']?.supported || results['2ch_cbr']?.supported);
+        const encoderSupported6ch = Boolean(results['6ch_vbr']?.supported || results['6ch_cbr']?.supported);
+
+        codecs[candidate.id] = {
+            label: candidate.label,
+            encoderCodec: candidate.encoderCodec,
+            mseCodec: candidate.mseCodec,
+            encoderSupported2ch,
+            encoderSupported6ch,
+            mseVideoMp4,
+            mseAudioMp4,
+            playableInMp4: encoderSupported2ch && (mseVideoMp4 ?? mseAudioMp4),
+            configs: results,
+        };
+    }
+
+    const recommended = ['aac', 'opus'].find(id => codecs[id]?.playableInMp4) || null;
+    return { available, secureContext, mseAvailable: Boolean(MSE), codecs, recommended };
+}
+
 // Clear ASS subtitles
 function cleanSubtitleText(codec, rawText) {
     if (codec === "S_TEXT/ASS" || codec === "S_TEXT/SSA") {
@@ -760,6 +835,9 @@ class CoreEngine {
 
     async _bootAudioEncoder(targetAudioTrack) {
         if (!targetAudioTrack) throw new Error('Missing audio track.');
+        if (typeof AudioEncoder !== 'function') {
+            throw new Error('This browser does not support the WebCodecs AudioEncoder API.');
+        }
         const generation = ++this._audioGeneration;
         const demuxer = this.demuxer;
         this._encoderError = null;
@@ -797,7 +875,7 @@ class CoreEngine {
                 bitrateMode: test.vbr ? "variable" : "constant"
             };
 
-            const support = await AudioEncoder.isConfigSupported(config);
+            const support = await probeAudioEncoderConfig(config);
             if (support.supported) {
                 this.log(`Encoder supports ${test.channels} channels (${test.vbr ? 'VBR' : 'CBR'}).`);
                 finalConfig = config;
