@@ -16,7 +16,13 @@ extern "C" {
         extradata_size: i32,
     ) -> i32;
 
-    fn decode_audio(data_ptr: *const u8, data_size: i32, pts: i64, trim_start: u32, trim_end: u32) -> i32;
+    fn decode_audio(
+        data_ptr: *const u8,
+        data_size: i32,
+        pts: i64,
+        trim_start: u32,
+        trim_end: u32,
+    ) -> i32;
     fn get_decoded_audio_dts() -> i64;
 
     fn free_audio();
@@ -67,20 +73,26 @@ impl HevcConfig {
             return Err("Invalid HEVC decoder configuration record".into());
         }
         let nal_length_size = (private[21] & 3) as usize + 1;
-        if nal_length_size == 3 { return Err("Invalid HEVC NAL length size".into()); }
+        if nal_length_size == 3 {
+            return Err("Invalid HEVC NAL length size".into());
+        }
         let mut data = private.to_vec();
         let mut parameter_sets = Vec::new();
         let mut array_headers = Vec::new();
         let mut present = 0u8;
         let mut offset = 23;
         for _ in 0..private[22] {
-            if offset + 3 > private.len() { return Err("Truncated HEVC parameter array".into()); }
+            if offset + 3 > private.len() {
+                return Err("Truncated HEVC parameter array".into());
+            }
             let array_header = offset;
             let nal_type = private[offset] & 0x3f;
             let count = u16::from_be_bytes([private[offset + 1], private[offset + 2]]);
             offset += 3;
             for _ in 0..count {
-                if offset + 2 > private.len() { return Err("Truncated HEVC parameter length".into()); }
+                if offset + 2 > private.len() {
+                    return Err("Truncated HEVC parameter length".into());
+                }
                 let length = u16::from_be_bytes([private[offset], private[offset + 1]]) as usize;
                 offset += 2;
                 if length < 2 || length > private.len() - offset {
@@ -96,30 +108,60 @@ impl HevcConfig {
                 }
                 offset += length;
             }
-            if (32..=34).contains(&nal_type) { array_headers.push(array_header); }
+            if (32..=34).contains(&nal_type) {
+                array_headers.push(array_header);
+            }
         }
-        if offset != private.len() { return Err("Unexpected trailing HEVC configuration data".into()); }
+        if offset != private.len() {
+            return Err("Unexpected trailing HEVC configuration data".into());
+        }
         // hvc1 requires VPS/SPS/PPS in hvcC, complete arrays, and no in-band
         // parameter sets. Keep hev1 when the configuration lacks a full set.
         let hvc1 = present == 7;
         if hvc1 {
-            for header in array_headers { data[header] |= 0x80; }
+            for header in array_headers {
+                data[header] |= 0x80;
+            }
         }
-        let space = match private[1] >> 6 { 1 => "A", 2 => "B", 3 => "C", _ => "" };
+        let space = match private[1] >> 6 {
+            1 => "A",
+            2 => "B",
+            3 => "C",
+            _ => "",
+        };
         let profile = private[1] & 0x1f;
         let tier = if private[1] & 0x20 == 0 { 'L' } else { 'H' };
         let compatibility = u32::from_be_bytes(private[2..6].try_into().unwrap()).reverse_bits();
-        let mut codec_string = format!("{}.{}{}.{:X}.{}{}",
-            if hvc1 { "hvc1" } else { "hev1" }, space, profile, compatibility, tier, private[12]);
+        let mut codec_string = format!(
+            "{}.{}{}.{:X}.{}{}",
+            if hvc1 { "hvc1" } else { "hev1" },
+            space,
+            profile,
+            compatibility,
+            tier,
+            private[12]
+        );
         let constraints = &private[6..12];
         if let Some(last) = constraints.iter().rposition(|&byte| byte != 0) {
-            for byte in &constraints[..=last] { codec_string.push_str(&format!(".{:02X}", byte)); }
+            for byte in &constraints[..=last] {
+                codec_string.push_str(&format!(".{:02X}", byte));
+            }
         }
-        Ok(Self { data, codec_string, nal_length_size, hvc1, parameter_sets })
+        Ok(Self {
+            data,
+            codec_string,
+            nal_length_size,
+            hvc1,
+            parameter_sets,
+        })
     }
 
     fn sample_entry(&self) -> &'static [u8; 4] {
-        if self.hvc1 { b"hvc1" } else { b"hev1" }
+        if self.hvc1 {
+            b"hvc1"
+        } else {
+            b"hev1"
+        }
     }
 
     fn package_sample(&self, sample: &[u8]) -> Result<Vec<u8>, String> {
@@ -156,8 +198,11 @@ impl HevcConfig {
 fn codec_delay_ns(codec: &str, private: &[u8], declared: Option<u64>) -> u64 {
     declared.unwrap_or_else(|| {
         if codec == "A_OPUS" && private.len() >= 12 && private.starts_with(b"OpusHead") {
-            (u16::from_le_bytes([private[10], private[11]]) as u64 * 1_000_000_000 + 24_000) / 48_000
-        } else { 0 }
+            (u16::from_le_bytes([private[10], private[11]]) as u64 * 1_000_000_000 + 24_000)
+                / 48_000
+        } else {
+            0
+        }
     })
 }
 
@@ -167,48 +212,80 @@ fn audio_parameters(codec: &str, private: &[u8], rate: u32, channels: u16) -> (u
     } else if codec == "A_FLAC" {
         if let Some(metadata) = flac_metadata(private) {
             let info = &metadata[4..38];
-            (((info[10] as u32) << 12) | ((info[11] as u32) << 4) | ((info[12] as u32) >> 4),
-                ((info[12] >> 1) & 7) as u16 + 1)
-        } else { (rate, channels) }
-    } else { (rate, channels) }
+            (
+                ((info[10] as u32) << 12) | ((info[11] as u32) << 4) | ((info[12] as u32) >> 4),
+                ((info[12] >> 1) & 7) as u16 + 1,
+            )
+        } else {
+            (rate, channels)
+        }
+    } else {
+        (rate, channels)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum NativeAudioFormat { Aac, Opus, Flac }
+enum NativeAudioFormat {
+    Aac,
+    Opus,
+    Flac,
+}
 
 // Browser support is queried in JS; this only describes formats this MP4 writer can package.
 fn native_audio_format(codec: &str, private: &[u8]) -> Option<NativeAudioFormat> {
     match codec {
-        codec if (codec == "A_AAC" || codec.starts_with("A_AAC/")) && private.len() >= 2 =>
-            Some(NativeAudioFormat::Aac),
-        "A_OPUS" if private.len() >= 19 && &private[..8] == b"OpusHead"
-            && private[8] == 1 && private[9] > 0
-            && (if private[18] == 0 { private[9] <= 2 }
-                else { private.len() >= 21 + private[9] as usize
-                    && private[19] > 0 }) =>
-            Some(NativeAudioFormat::Opus),
+        codec if (codec == "A_AAC" || codec.starts_with("A_AAC/")) && private.len() >= 2 => {
+            Some(NativeAudioFormat::Aac)
+        }
+        "A_OPUS"
+            if private.len() >= 19
+                && &private[..8] == b"OpusHead"
+                && private[8] == 1
+                && private[9] > 0
+                && (if private[18] == 0 {
+                    private[9] <= 2
+                } else {
+                    private.len() >= 21 + private[9] as usize && private[19] > 0
+                }) =>
+        {
+            Some(NativeAudioFormat::Opus)
+        }
         "A_FLAC" if flac_metadata(private).is_some() => Some(NativeAudioFormat::Flac),
         _ => None,
     }
 }
 
 fn flac_metadata(private: &[u8]) -> Option<&[u8]> {
-    if private.len() < 42 || !private.starts_with(b"fLaC") { return None; }
+    if private.len() < 42 || !private.starts_with(b"fLaC") {
+        return None;
+    }
     let metadata = &private[4..];
-    if metadata[0] & 0x7f != 0 || metadata[1..4] != [0, 0, 34] { return None; }
+    if metadata[0] & 0x7f != 0 || metadata[1..4] != [0, 0, 34] {
+        return None;
+    }
     let stream_info = &metadata[4..38];
     let sample_rate = ((stream_info[10] as u32) << 12)
-        | ((stream_info[11] as u32) << 4) | ((stream_info[12] as u32) >> 4);
-    if sample_rate == 0 { return None; }
+        | ((stream_info[11] as u32) << 4)
+        | ((stream_info[12] as u32) >> 4);
+    if sample_rate == 0 {
+        return None;
+    }
     let mut pos = 0usize;
     loop {
-        if pos + 4 > metadata.len() { return None; }
+        if pos + 4 > metadata.len() {
+            return None;
+        }
         let size = ((metadata[pos + 1] as usize) << 16)
-            | ((metadata[pos + 2] as usize) << 8) | metadata[pos + 3] as usize;
+            | ((metadata[pos + 2] as usize) << 8)
+            | metadata[pos + 3] as usize;
         let last = metadata[pos] & 0x80 != 0;
         pos = pos.checked_add(4 + size)?;
-        if pos > metadata.len() { return None; }
-        if last { return (pos == metadata.len()).then_some(metadata); }
+        if pos > metadata.len() {
+            return None;
+        }
+        if last {
+            return (pos == metadata.len()).then_some(metadata);
+        }
     }
 }
 
@@ -232,12 +309,19 @@ fn opus_packet_samples(packet: &[u8]) -> Option<u32> {
 }
 
 fn flac_frame_samples(frame: &[u8]) -> Option<u32> {
-    if frame.len() < 6 || frame[0] != 0xff || frame[1] & 0xfe != 0xf8 { return None; }
+    if frame.len() < 6 || frame[0] != 0xff || frame[1] & 0xfe != 0xf8 {
+        return None;
+    }
     let code = frame[2] >> 4;
     let number = frame[4];
-    let number_len = if number & 0x80 == 0 { 1 }
-        else { number.leading_ones() as usize };
-    if number_len == 0 || number_len > 7 { return None; }
+    let number_len = if number & 0x80 == 0 {
+        1
+    } else {
+        number.leading_ones() as usize
+    };
+    if number_len == 0 || number_len > 7 {
+        return None;
+    }
     let extra = 4 + number_len;
     match code {
         1 => Some(192),
@@ -344,7 +428,8 @@ pub extern "C" fn get_mkv_info_fast_json(ptr: *const u8, len: usize) -> *mut c_c
                 "avc1.4d401e".to_string()
             }
         } else if codec == "V_MPEGH/ISO/HEVC" {
-            HevcConfig::parse(private_data).map(|config| config.codec_string)
+            HevcConfig::parse(private_data)
+                .map(|config| config.codec_string)
                 .unwrap_or_else(|_| "unknown".into())
         } else if codec == "A_AAC" || codec.starts_with("A_AAC/") {
             if private_data.len() >= 2 {
@@ -497,8 +582,12 @@ pub extern "C" fn get_mkv_info_fast_json(ptr: *const u8, len: usize) -> *mut c_c
     }
 
     for track in &mut tracks {
-        let (rate, channels) = audio_parameters(&track.codec_id, &track.codec_private,
-            track.sample_rate as u32, track.channels as u16);
+        let (rate, channels) = audio_parameters(
+            &track.codec_id,
+            &track.codec_private,
+            track.sample_rate as u32,
+            track.channels as u16,
+        );
         track.sample_rate = rate as f64;
         track.channels = channels as u64;
     }
@@ -650,9 +739,9 @@ fn read_ebml_uint(data: &[u8]) -> Result<u64, String> {
     if data.len() > 8 {
         return Err("EBML unsigned integer exceeds eight bytes".into());
     }
-    Ok(data.iter().fold(0u64, |value, &byte| {
-        (value << 8) | byte as u64
-    }))
+    Ok(data
+        .iter()
+        .fold(0u64, |value, &byte| (value << 8) | byte as u64))
 }
 
 fn read_ebml_int(data: &[u8]) -> Result<i64, String> {
@@ -725,6 +814,14 @@ pub struct Demuxer {
     last_error: Option<CString>,
     current_cluster_time: u64,
 
+    output_audio_format: NativeAudioFormat,
+    output_audio_sample_rate: u32,
+    output_opus_head: Vec<u8>,
+    output_opus_pre_skip: u16,
+    video_needs_keyframe: bool,
+    video_seek_min_pts: Option<u64>,
+    post_seek_video_frames: u8,
+
     mfra_ledger: Vec<MfraEntry>,
     absolute_file_offset: u64,
     init_segment_len: u64,
@@ -779,6 +876,13 @@ impl Demuxer {
             last_segment_len: 0,
             last_error: None,
             current_cluster_time: 0,
+            output_audio_format: NativeAudioFormat::Aac,
+            output_audio_sample_rate: 0,
+            output_opus_head: Vec::new(),
+            output_opus_pre_skip: 0,
+            video_needs_keyframe: false,
+            video_seek_min_pts: None,
+            post_seek_video_frames: 0,
             mfra_ledger: Vec::new(),
             absolute_file_offset: 0,
             init_segment_len: 0,
@@ -795,7 +899,11 @@ impl Demuxer {
         self.audio_priming_remaining = self.audio_delay_samples;
         self.audio_roll_history.clear();
         self.encoded_audio_next_dts = None;
-        if self.needs_transcode { unsafe { reset_audio(); } }
+        if self.needs_transcode {
+            unsafe {
+                reset_audio();
+            }
+        }
         self.staged_video_frames.clear();
         self.staged_audio_frames.clear();
         self.staged_media_bytes = 0;
@@ -810,6 +918,53 @@ impl Demuxer {
         self.absolute_file_offset = self.init_segment_len;
 
         self.seq_number = 1;
+        self.current_cluster_time = 0;
+        self.video_needs_keyframe = true;
+        self.video_seek_min_pts = None;
+        self.post_seek_video_frames = 0;
+    }
+
+    fn effective_audio_format(&self) -> Option<NativeAudioFormat> {
+        if self.needs_transcode {
+            Some(self.output_audio_format)
+        } else {
+            native_audio_format(&self.audio_codec_id, &self.audio_private)
+        }
+    }
+
+    fn is_opus_output(&self) -> bool {
+        self.effective_audio_format() == Some(NativeAudioFormat::Opus)
+    }
+
+    fn effective_audio_sample_rate(&self) -> u32 {
+        if self.needs_transcode {
+            if self.output_audio_format == NativeAudioFormat::Opus {
+                48_000
+            } else if self.output_audio_sample_rate > 0 {
+                self.output_audio_sample_rate
+            } else {
+                self.audio_sample_rate
+            }
+        } else {
+            self.audio_sample_rate
+        }
+    }
+
+    fn active_opus_head(&self) -> &[u8] {
+        if self.needs_transcode {
+            &self.output_opus_head
+        } else {
+            &self.audio_private
+        }
+    }
+
+    fn opus_preroll_samples(&self) -> u64 {
+        let preroll_ns = if self.needs_transcode {
+            80_000_000
+        } else {
+            self.audio_seek_preroll_ns.max(80_000_000)
+        };
+        (preroll_ns as u128 * 48_000).div_ceil(1_000_000_000) as u64
     }
 
     pub fn init(&mut self, chunk: &[u8]) -> Result<Vec<u8>, String> {
@@ -874,7 +1029,9 @@ impl Demuxer {
                 Ok(MatroskaSpec::CodecID(id)) => current.codec = Some(id),
                 Ok(MatroskaSpec::CodecPrivate(data)) => current.private = Some(data),
                 Ok(MatroskaSpec::DefaultDuration(d)) => current.dur_ns = d,
-                Ok(MatroskaSpec::SamplingFrequency(freq)) => current.sample_rate = Some(freq as u32),
+                Ok(MatroskaSpec::SamplingFrequency(freq)) => {
+                    current.sample_rate = Some(freq as u32)
+                }
                 Ok(MatroskaSpec::Channels(ch)) => current.channels = Some(ch as u16),
                 Ok(MatroskaSpec::CodecDelay(delay)) => current.delay = Some(delay),
                 Ok(MatroskaSpec::SeekPreRoll(preroll)) => current.preroll = Some(preroll),
@@ -887,15 +1044,22 @@ impl Demuxer {
 
         self.hevc_config = if self.codec_id == "V_MPEGH/ISO/HEVC" {
             Some(HevcConfig::parse(&self.codec_private)?)
-        } else { None };
+        } else {
+            None
+        };
 
         // Use codec headers for the actual decoded clock in BOTH routes. Opus
         // always decodes at 48 kHz; FLAC's STREAMINFO is authoritative.
-        (self.audio_sample_rate, self.audio_channels) = audio_parameters(&self.audio_codec_id,
-            &self.audio_private, self.audio_sample_rate, self.audio_channels);
+        (self.audio_sample_rate, self.audio_channels) = audio_parameters(
+            &self.audio_codec_id,
+            &self.audio_private,
+            self.audio_sample_rate,
+            self.audio_channels,
+        );
         let delay_ns = codec_delay_ns(&self.audio_codec_id, &self.audio_private, audio_delay);
         self.audio_delay_samples = ((delay_ns as u128 * self.audio_sample_rate as u128
-            + 500_000_000) / 1_000_000_000) as u64;
+            + 500_000_000)
+            / 1_000_000_000) as u64;
         self.audio_priming_remaining = self.audio_delay_samples;
 
         // Start the C decoder
@@ -922,10 +1086,11 @@ impl Demuxer {
                 target_channels = 6;
             }
 
+            let out_sample_rate = self.effective_audio_sample_rate();
             let result = unsafe {
                 init_audio(
                     codec_name.as_ptr(),
-                    self.audio_sample_rate as i32,
+                    out_sample_rate as i32,
                     target_channels as i32,
                     self.audio_channels as i32,
                     private_ptr,
@@ -934,8 +1099,13 @@ impl Demuxer {
             };
             if result < 0 {
                 let detail_ptr = unsafe { audio_error_message(result) };
-                let detail = if detail_ptr.is_null() { "Unknown FFmpeg error".into() }
-                             else { unsafe { CStr::from_ptr(detail_ptr) }.to_string_lossy().into_owned() };
+                let detail = if detail_ptr.is_null() {
+                    "Unknown FFmpeg error".into()
+                } else {
+                    unsafe { CStr::from_ptr(detail_ptr) }
+                        .to_string_lossy()
+                        .into_owned()
+                };
                 return Err(format!(
                     "Audio decoder initialization failed for {}: {} (code {}, {} Hz, source channels {}, output channels {})",
                     self.audio_codec_id, detail, result, self.audio_sample_rate,
@@ -945,6 +1115,14 @@ impl Demuxer {
 
             // FIX 2: Save the downmixed channels so the MP4 headers match!
             self.audio_channels = target_channels;
+        }
+
+        if self.audio_track_id > 0
+            && self.needs_transcode
+            && self.output_audio_format == NativeAudioFormat::Opus
+            && native_audio_format("A_OPUS", &self.output_opus_head).is_none()
+        {
+            return Err("Missing or invalid encoder OpusHead for transcoded Opus output".into());
         }
 
         if self.codec_private.is_empty() {
@@ -971,9 +1149,14 @@ impl Demuxer {
             self.codec_private[1] = 0x64;
         }
 
-        if self.audio_track_id > 0 && !self.needs_transcode
-            && native_audio_format(&self.audio_codec_id, &self.audio_private).is_none() {
-            return Err(format!("Native MP4 muxing is unavailable for {}", self.audio_codec_id));
+        if self.audio_track_id > 0
+            && !self.needs_transcode
+            && native_audio_format(&self.audio_codec_id, &self.audio_private).is_none()
+        {
+            return Err(format!(
+                "Native MP4 muxing is unavailable for {}",
+                self.audio_codec_id
+            ));
         }
         if !self.needs_transcode {
             match native_audio_format(&self.audio_codec_id, &self.audio_private) {
@@ -984,7 +1167,8 @@ impl Demuxer {
                 Some(NativeAudioFormat::Flac) => {
                     let stream_info = &flac_metadata(&self.audio_private).unwrap()[4..38];
                     self.audio_sample_rate = ((stream_info[10] as u32) << 12)
-                        | ((stream_info[11] as u32) << 4) | ((stream_info[12] as u32) >> 4);
+                        | ((stream_info[11] as u32) << 4)
+                        | ((stream_info[12] as u32) >> 4);
                     self.audio_channels = ((stream_info[12] >> 1) & 7) as u16 + 1;
                 }
                 _ => {}
@@ -1091,9 +1275,17 @@ impl Demuxer {
         mp4.extend_from_slice(&1u32.to_be_bytes());
 
         let is_hevc = self.codec_id == "V_MPEGH/ISO/HEVC";
-        let sample_entry_tag = self.hevc_config.as_ref().map_or(b"avc1", HevcConfig::sample_entry);
+        let sample_entry_tag = self
+            .hevc_config
+            .as_ref()
+            .map_or(b"avc1", HevcConfig::sample_entry);
         let config_box_tag = if is_hevc { b"hvcC" } else { b"avcC" };
-        let config_data = self.hevc_config.as_ref().map_or(self.codec_private.as_slice(), |config| config.data.as_slice());
+        let config_data = self
+            .hevc_config
+            .as_ref()
+            .map_or(self.codec_private.as_slice(), |config| {
+                config.data.as_slice()
+            });
 
         let sample_entry = start_box(&mut mp4, sample_entry_tag);
         mp4.extend_from_slice(&[0; 6]);
@@ -1108,11 +1300,7 @@ impl Demuxer {
         mp4.extend_from_slice(&[0; 32]);
         mp4.extend_from_slice(&0x0018u16.to_be_bytes());
         mp4.extend_from_slice(&(-1i16).to_be_bytes());
-        write_box_header(
-            &mut mp4,
-            config_box_tag,
-            (8 + config_data.len()) as u32,
-        );
+        write_box_header(&mut mp4, config_box_tag, (8 + config_data.len()) as u32);
         mp4.extend_from_slice(config_data);
         end_box(&mut mp4, sample_entry);
         end_box(&mut mp4, stsd);
@@ -1159,24 +1347,33 @@ impl Demuxer {
             ]);
             end_box(&mut mp4, a_tkhd);
 
-            if !self.needs_transcode && (self.audio_delay_samples > 0 || self.audio_codec_id == "A_OPUS") {
-                // dOps alone does not place priming on the presentation timeline.
-                // A single edit applies the delay to every fragment, including seeks.
+            let elst_delay_samples = if self.needs_transcode {
+                if self.is_opus_output() {
+                    self.output_opus_pre_skip as u64
+                } else {
+                    0
+                }
+            } else {
+                self.audio_delay_samples
+            };
+
+            if elst_delay_samples > 0 || self.is_opus_output() {
                 let edts = start_box(&mut mp4, b"edts");
                 let elst = start_box(&mut mp4, b"elst");
                 mp4.extend_from_slice(&[1, 0, 0, 0]);
                 mp4.extend_from_slice(&1u32.to_be_bytes());
                 mp4.extend_from_slice(&0u64.to_be_bytes()); // implicit duration
-                mp4.extend_from_slice(&self.audio_delay_samples.to_be_bytes());
+                mp4.extend_from_slice(&elst_delay_samples.to_be_bytes());
                 mp4.extend_from_slice(&[0, 1, 0, 0]); // media rate 1.0
                 end_box(&mut mp4, elst);
                 end_box(&mut mp4, edts);
             }
 
             let a_mdia = start_box(&mut mp4, b"mdia");
+            let out_sample_rate = self.effective_audio_sample_rate();
             let a_mdhd = start_box(&mut mp4, b"mdhd");
             mp4.extend_from_slice(&[0; 12]);
-            mp4.extend_from_slice(&self.audio_sample_rate.to_be_bytes());
+            mp4.extend_from_slice(&out_sample_rate.to_be_bytes());
             mp4.extend_from_slice(&0u32.to_be_bytes());
             mp4.extend_from_slice(&[0x15, 0xc7, 0, 0]);
             end_box(&mut mp4, a_mdhd);
@@ -1209,8 +1406,7 @@ impl Demuxer {
             mp4.extend_from_slice(&[0; 4]);
             mp4.extend_from_slice(&1u32.to_be_bytes());
 
-            let audio_format = if self.needs_transcode { NativeAudioFormat::Aac }
-                else { native_audio_format(&self.audio_codec_id, &self.audio_private).unwrap() };
+            let audio_format = self.effective_audio_format().unwrap();
             let entry_tag: &[u8; 4] = match audio_format {
                 NativeAudioFormat::Aac => b"mp4a",
                 NativeAudioFormat::Opus => b"Opus",
@@ -1220,33 +1416,48 @@ impl Demuxer {
             mp4.extend_from_slice(&[0; 6]);
             mp4.extend_from_slice(&1u16.to_be_bytes());
             mp4.extend_from_slice(&[0; 8]);
-            let channel_count = if audio_format == NativeAudioFormat::Opus
-                && self.audio_private[18] != 0 {
-                self.audio_private[19] as u16 + self.audio_private[20] as u16
-            } else { self.audio_channels };
+            let channel_count = if audio_format == NativeAudioFormat::Opus {
+                let head = self.active_opus_head();
+                if head[18] != 0 {
+                    head[19] as u16 + head[20] as u16
+                } else {
+                    head[9] as u16
+                }
+            } else {
+                self.audio_channels
+            };
             mp4.extend_from_slice(&channel_count.to_be_bytes());
+
             let sample_size = if audio_format == NativeAudioFormat::Flac {
                 let metadata = flac_metadata(&self.audio_private).unwrap();
                 ((((metadata[16] & 1) as u16) << 4) | (metadata[17] >> 4) as u16) + 1
-            } else { 16 };
+            } else {
+                16
+            };
             mp4.extend_from_slice(&sample_size.to_be_bytes());
             mp4.extend_from_slice(&0u16.to_be_bytes());
             mp4.extend_from_slice(&0u16.to_be_bytes());
-            let mut entry_rate = self.audio_sample_rate;
-            while entry_rate > 65535 && entry_rate % 2 == 0 { entry_rate /= 2; }
+            let mut entry_rate = out_sample_rate;
+            while entry_rate > 65535 && entry_rate % 2 == 0 {
+                entry_rate /= 2;
+            }
             entry_rate = entry_rate.min(65535);
             mp4.extend_from_slice(&(entry_rate << 16).to_be_bytes());
 
             match audio_format {
                 NativeAudioFormat::Opus => {
-                    let head = &self.audio_private;
+                    let head = self.active_opus_head();
                     let dops = start_box(&mut mp4, b"dOps");
                     mp4.extend_from_slice(&[0, head[9]]);
                     mp4.extend_from_slice(&u16::from_le_bytes([head[10], head[11]]).to_be_bytes());
-                    mp4.extend_from_slice(&u32::from_le_bytes([head[12], head[13], head[14], head[15]]).to_be_bytes());
+                    mp4.extend_from_slice(
+                        &u32::from_le_bytes([head[12], head[13], head[14], head[15]]).to_be_bytes(),
+                    );
                     mp4.extend_from_slice(&i16::from_le_bytes([head[16], head[17]]).to_be_bytes());
                     mp4.push(head[18]);
-                    if head[18] != 0 { mp4.extend_from_slice(&head[19..21 + head[9] as usize]); }
+                    if head[18] != 0 {
+                        mp4.extend_from_slice(&head[19..21 + head[9] as usize]);
+                    }
                     end_box(&mut mp4, dops);
                 }
                 NativeAudioFormat::Flac => {
@@ -1259,58 +1470,58 @@ impl Demuxer {
                     let esds = start_box(&mut mp4, b"esds");
                     mp4.extend_from_slice(&[0; 4]);
 
-            //  AAC CONFIGURATOR
-            let mut dynamic_aac_config = vec![0x11, 0x90]; // Default 48k Stereo
+                    //  AAC CONFIGURATOR
+                    let mut dynamic_aac_config = vec![0x11, 0x90]; // Default 48k Stereo
 
-            if self.needs_transcode || self.audio_private.is_empty() {
-                let sr_idx = match self.audio_sample_rate {
-                    96000 => 0,
-                    88200 => 1,
-                    64000 => 2,
-                    48000 => 3,
-                    44100 => 4,
-                    32000 => 5,
-                    24000 => 6,
-                    22050 => 7,
-                    16000 => 8,
-                    12000 => 9,
-                    11025 => 10,
-                    8000 => 11,
-                    7350 => 12,
-                    _ => 3, // fallback to 48k
-                };
+                    if self.needs_transcode || self.audio_private.is_empty() {
+                        let sr_idx = match self.audio_sample_rate {
+                            96000 => 0,
+                            88200 => 1,
+                            64000 => 2,
+                            48000 => 3,
+                            44100 => 4,
+                            32000 => 5,
+                            24000 => 6,
+                            22050 => 7,
+                            16000 => 8,
+                            12000 => 9,
+                            11025 => 10,
+                            8000 => 11,
+                            7350 => 12,
+                            _ => 3, // fallback to 48k
+                        };
 
-                // AAC-LC Object Type is 2. (2 << 3 = 16)
-                let asc1 = 16 | (sr_idx >> 1);
-                let asc2 = ((sr_idx & 1) << 7) | ((self.audio_channels as u8) << 3);
-                dynamic_aac_config = vec![asc1, asc2];
-            }
+                        // AAC-LC Object Type is 2. (2 << 3 = 16)
+                        let asc1 = 16 | (sr_idx >> 1);
+                        let asc2 = ((sr_idx & 1) << 7) | ((self.audio_channels as u8) << 3);
+                        dynamic_aac_config = vec![asc1, asc2];
+                    }
 
-            let (private_bytes, private_len) =
-                if self.needs_transcode || self.audio_private.is_empty() {
-                    (dynamic_aac_config.as_slice(), 2u8)
-                } else {
-                    (
-                        self.audio_private.as_slice(),
-                        self.audio_private.len() as u8,
-                    )
-                };
+                    let (private_bytes, private_len) =
+                        if self.needs_transcode || self.audio_private.is_empty() {
+                            (dynamic_aac_config.as_slice(), 2u8)
+                        } else {
+                            (
+                                self.audio_private.as_slice(),
+                                self.audio_private.len() as u8,
+                            )
+                        };
 
-            let dec_config_len = 13 + 2 + private_len;
-            let es_desc_len = 3 + 2 + dec_config_len + 3;
+                    let dec_config_len = 13 + 2 + private_len;
+                    let es_desc_len = 3 + 2 + dec_config_len + 3;
 
-            mp4.extend_from_slice(&[0x03, es_desc_len]);
-            mp4.extend_from_slice(&[0x00, 0x00, 0x00]);
-            mp4.extend_from_slice(&[0x04, dec_config_len]);
-            mp4.extend_from_slice(&[0x40, 0x15]);
-            mp4.extend_from_slice(&[0x00, 0x00, 0x00]);
-            mp4.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]);
-            mp4.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]);
+                    mp4.extend_from_slice(&[0x03, es_desc_len]);
+                    mp4.extend_from_slice(&[0x00, 0x00, 0x00]);
+                    mp4.extend_from_slice(&[0x04, dec_config_len]);
+                    mp4.extend_from_slice(&[0x40, 0x15]);
+                    mp4.extend_from_slice(&[0x00, 0x00, 0x00]);
+                    mp4.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]);
+                    mp4.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]);
 
-            mp4.extend_from_slice(&[0x05, private_len]);
-            mp4.extend_from_slice(private_bytes);
+                    mp4.extend_from_slice(&[0x05, private_len]);
+                    mp4.extend_from_slice(private_bytes);
 
-            mp4.extend_from_slice(&[0x06, 0x01, 0x02]);
+                    mp4.extend_from_slice(&[0x06, 0x01, 0x02]);
                     end_box(&mut mp4, esds);
                 }
             }
@@ -1319,7 +1530,8 @@ impl Demuxer {
             end_box(&mut mp4, a_stsd);
 
             if audio_format == NativeAudioFormat::Opus {
-                let distance = -((self.opus_preroll_samples().div_ceil(120)).min(i16::MAX as u64) as i16);
+                let distance =
+                    -((self.opus_preroll_samples().div_ceil(120)).min(i16::MAX as u64) as i16);
                 write_roll_groups(&mut mp4, &[distance], false);
             }
 
@@ -1352,10 +1564,19 @@ impl Demuxer {
         self.absolute_file_offset = mp4.len() as u64;
         self.init_segment_len = self.absolute_file_offset;
 
+        self.video_needs_keyframe = true;
+        self.video_seek_min_pts = None;
+        self.post_seek_video_frames = 0;
+
         Ok(mp4)
     }
 
-    fn stage_media_block(&mut self, block_data: &[u8], is_keyframe: bool, padding_ns: i64) -> Result<(), String> {
+    fn stage_media_block(
+        &mut self,
+        block_data: &[u8],
+        is_keyframe: bool,
+        padding_ns: i64,
+    ) -> Result<(), String> {
         let (track_id, header_len) = read_vint(block_data);
         if block_data.len() <= header_len + 3 {
             return Ok(());
@@ -1368,19 +1589,35 @@ impl Demuxer {
             ((abs_pts_ms_i64 as u128 * self.timestamp_scale as u128) / 1_000_000) as u64;
 
         if track_id == self.video_track_id {
+            let pts = abs_pts_ms * 90;
+
+            if self.video_needs_keyframe {
+                if !is_keyframe {
+                    return Ok(());
+                }
+                self.video_needs_keyframe = false;
+                self.video_seek_min_pts = Some(pts);
+                self.post_seek_video_frames = 0;
+            } else if let Some(min_pts) = self.video_seek_min_pts {
+                if is_keyframe || self.post_seek_video_frames >= 16 {
+                    self.video_seek_min_pts = None;
+                } else {
+                    self.post_seek_video_frames += 1;
+                    if pts < min_pts {
+                        return Ok(());
+                    }
+                }
+            }
+
             let data = match &self.hevc_config {
                 Some(config) => config.package_sample(&block_data[offset..])?,
                 None => block_data[offset..].to_vec(),
             };
-            if data.is_empty() { return Ok(()); }
+            if data.is_empty() {
+                return Ok(());
+            }
             let size = data.len() as u32;
             let pts = abs_pts_ms * 90;
-            // Matroska block timestamps are presentation times, in decode
-            // order. A future reference frame can be many frames ahead of DTS
-            // (especially HEVC with deep B-frame reordering). It is not a
-            // decode discontinuity. trun carries durations, not per-sample
-            // DTS: jumping this clock inside a run makes every subsequent
-            // composition offset refer to a different clock than the browser.
             if self.base_decode_time == 0 {
                 self.base_decode_time = pts;
             }
@@ -1399,44 +1636,71 @@ impl Demuxer {
             self.staged_media_bytes = self.staged_media_bytes.saturating_add(size as usize);
         } else if track_id == self.audio_track_id {
             let frames = parse_lacing(block_data, header_len);
-            if frames.is_empty() { return Err("Invalid audio lacing".into()); }
-            let durations: Vec<u32> = frames.iter().map(|data| match self.audio_codec_id.as_str() {
-                "A_AC3" | "A_EAC3" => Ok(1536),
-                "A_OPUS" => opus_packet_samples(data).ok_or("Invalid Opus packet duration"),
-                "A_DTS" => Ok(512),
-                "A_TRUEHD" => Ok(40),
-                "A_FLAC" => flac_frame_samples(data).ok_or("Invalid FLAC frame duration"),
-                _ => Ok(1024),
-            }).collect::<Result<_, _>>()?;
+            if frames.is_empty() {
+                return Err("Invalid audio lacing".into());
+            }
+            let durations: Vec<u32> = frames
+                .iter()
+                .map(|data| match self.audio_codec_id.as_str() {
+                    "A_AC3" | "A_EAC3" => Ok(1536),
+                    "A_OPUS" => opus_packet_samples(data).ok_or("Invalid Opus packet duration"),
+                    "A_DTS" => Ok(512),
+                    "A_TRUEHD" => Ok(40),
+                    "A_FLAC" => flac_frame_samples(data).ok_or("Invalid FLAC frame duration"),
+                    _ => Ok(1024),
+                })
+                .collect::<Result<_, _>>()?;
             let padding = ((padding_ns.unsigned_abs() as u128 * self.audio_sample_rate as u128
-                + 500_000_000) / 1_000_000_000) as u64;
+                + 500_000_000)
+                / 1_000_000_000) as u64;
             let total_samples: u64 = durations.iter().map(|&n| n as u64).sum();
-            if padding > total_samples { return Err("DiscardPadding exceeds audio block duration".into()); }
+            if padding > total_samples {
+                return Err("DiscardPadding exceeds audio block duration".into());
+            }
             // MP4 can express a shortened final Opus packet. Per-block leading
             // trim, fully discarded packets and padded FLAC need PCM trimming.
-            if !self.needs_transcode && padding > 0 && (padding_ns < 0
-                || self.audio_codec_id != "A_OPUS" || padding >= *durations.last().unwrap() as u64) {
-                return Err("Native audio trimming requires AAC conversion: unsupported DiscardPadding".into());
+            if !self.needs_transcode
+                && padding > 0
+                && (padding_ns < 0
+                    || self.audio_codec_id != "A_OPUS"
+                    || padding >= *durations.last().unwrap() as u64)
+            {
+                return Err(
+                    "Native audio trimming requires AAC conversion: unsupported DiscardPadding"
+                        .into(),
+                );
             }
-            let block_dts = ((abs_pts_ms_i64 as u128 * self.timestamp_scale as u128
-                * self.audio_sample_rate as u128) / 1_000_000_000) as u64;
+            let block_dts = ((abs_pts_ms_i64 as u128
+                * self.timestamp_scale as u128
+                * self.audio_sample_rate as u128)
+                / 1_000_000_000) as u64;
             let jitter = (self.timestamp_scale as u128 * self.audio_sample_rate as u128)
-                .div_ceil(1_000_000_000) as u64 + 1;
-            if self.audio_base_decode_time == 0 || block_dts.abs_diff(self.audio_base_decode_time) > jitter {
+                .div_ceil(1_000_000_000) as u64
+                + 1;
+            if self.audio_base_decode_time == 0
+                || block_dts.abs_diff(self.audio_base_decode_time) > jitter
+            {
                 self.audio_base_decode_time = block_dts;
             }
             let mut samples_before = 0u64;
-            let leading_samples = self.audio_priming_remaining.min(total_samples)
+            let leading_samples = self
+                .audio_priming_remaining
+                .min(total_samples)
                 .saturating_add(if padding_ns < 0 { padding } else { 0 });
             for (frame_data, samples_per_frame) in frames.into_iter().zip(durations) {
                 let dts = self.audio_base_decode_time;
                 self.audio_base_decode_time += samples_per_frame as u64;
-                let start_trim = leading_samples.saturating_sub(samples_before)
+                let start_trim = leading_samples
+                    .saturating_sub(samples_before)
                     .min(samples_per_frame as u64) as u32;
                 samples_before += samples_per_frame as u64;
                 let end_trim = if padding_ns > 0 {
-                    padding.saturating_sub(total_samples - samples_before).min(samples_per_frame as u64) as u32
-                } else { 0 };
+                    padding
+                        .saturating_sub(total_samples - samples_before)
+                        .min(samples_per_frame as u64) as u32
+                } else {
+                    0
+                };
 
                 let mut frame = Frame {
                     size: frame_data.len() as u32,
@@ -1447,13 +1711,20 @@ impl Demuxer {
                     ctts: 0,
                 };
                 if self.needs_transcode {
-                    self.audio_priming_remaining = self.audio_priming_remaining.saturating_sub(samples_per_frame as u64);
+                    self.audio_priming_remaining = self
+                        .audio_priming_remaining
+                        .saturating_sub(samples_per_frame as u64);
                     let trim_start = start_trim;
                     let trim_end = end_trim.min(samples_per_frame - trim_start);
-                    self.raw_audio_queue.push_back(AudioPacket { frame, trim_start, trim_end });
+                    self.raw_audio_queue.push_back(AudioPacket {
+                        frame,
+                        trim_start,
+                        trim_end,
+                    });
                 } else {
                     frame.duration -= end_trim;
-                    self.staged_media_bytes = self.staged_media_bytes.saturating_add(frame.data.len());
+                    self.staged_media_bytes =
+                        self.staged_media_bytes.saturating_add(frame.data.len());
                     self.staged_audio_frames.push(frame);
                 }
             }
@@ -1470,8 +1741,10 @@ impl Demuxer {
         if header_len == 0 || block_data.len() <= header_len + 3 {
             return Err("Invalid BlockGroup Block header or empty payload".into());
         }
-        if track_id != self.video_track_id && track_id != self.audio_track_id
-            && !self.subtitle_tracks.contains(&track_id) {
+        if track_id != self.video_track_id
+            && track_id != self.audio_track_id
+            && !self.subtitle_tracks.contains(&track_id)
+        {
             return Ok(());
         }
         if self.subtitle_tracks.contains(&track_id) {
@@ -1488,7 +1761,11 @@ impl Demuxer {
                 });
             }
         } else {
-            self.stage_media_block(block_data, !group.has_reference, group.discard_padding.unwrap_or(0))?;
+            self.stage_media_block(
+                block_data,
+                !group.has_reference,
+                group.discard_padding.unwrap_or(0),
+            )?;
         }
         Ok(())
     }
@@ -1497,8 +1774,8 @@ impl Demuxer {
         let mut group = PendingBlockGroup::default();
         let mut cursor = 0;
         while cursor < payload.len() {
-            let header = read_ebml_header(&payload[cursor..])?
-                .ok_or("Truncated BlockGroup child header")?;
+            let header =
+                read_ebml_header(&payload[cursor..])?.ok_or("Truncated BlockGroup child header")?;
             let size = header.size.ok_or("Unknown-sized BlockGroup child")?;
             let data_start = cursor
                 .checked_add(header.header_len)
@@ -1624,7 +1901,10 @@ impl Demuxer {
                 .header_len
                 .checked_add(size)
                 .ok_or("Cluster child size overflows address space")?;
-            if self.cluster_remaining.is_some_and(|remaining| end > remaining) {
+            if self
+                .cluster_remaining
+                .is_some_and(|remaining| end > remaining)
+            {
                 return Err("Cluster child exceeds its parent".into());
             }
             if end > available.len() {
@@ -1674,20 +1954,24 @@ impl Demuxer {
         self.staged_video_frames.len()
     }
 
-    fn opus_preroll_samples(&self) -> u64 {
-        (self.audio_seek_preroll_ns.max(80_000_000) as u128 * 48_000)
-            .div_ceil(1_000_000_000) as u64
-    }
-
-    pub fn should_emit_segment(&self, max_frames: usize, max_duration_ms: u32, max_bytes: usize) -> bool {
+    pub fn should_emit_segment(
+        &self,
+        max_frames: usize,
+        max_duration_ms: u32,
+        max_bytes: usize,
+    ) -> bool {
         // Decode timestamps and durations use each track's own timescale. Check
         // audio independently so sparse/absent video cannot hold audio forever.
         // Queue endpoints and a running byte count keep this query O(1).
         let duration_ms = |frames: &[Frame], timescale: u32| -> f64 {
             match (frames.first(), frames.last()) {
-                (Some(first), Some(last)) if timescale > 0 =>
-                    last.dts.saturating_add(last.duration as u64).saturating_sub(first.dts) as f64
-                        * 1000.0 / timescale as f64,
+                (Some(first), Some(last)) if timescale > 0 => {
+                    last.dts
+                        .saturating_add(last.duration as u64)
+                        .saturating_sub(first.dts) as f64
+                        * 1000.0
+                        / timescale as f64
+                }
                 _ => 0.0,
             }
         };
@@ -1695,24 +1979,70 @@ impl Demuxer {
             || (max_bytes > 0 && self.staged_media_bytes >= max_bytes)
             || (max_duration_ms > 0
                 && (duration_ms(&self.staged_video_frames, 90_000) >= max_duration_ms as f64
-                    || duration_ms(&self.staged_audio_frames, self.audio_sample_rate) >= max_duration_ms as f64))
+                    || duration_ms(
+                        &self.staged_audio_frames,
+                        self.effective_audio_sample_rate(),
+                    ) >= max_duration_ms as f64))
     }
 
     pub fn get_mp4_segment(&mut self) -> Vec<u8> {
-        if self.staged_video_frames.is_empty() && self.staged_audio_frames.is_empty() {
+        let video_frames = std::mem::take(&mut self.staged_video_frames);
+        let audio_frames = std::mem::take(&mut self.staged_audio_frames);
+        self.staged_media_bytes = 0;
+
+        if video_frames.is_empty() && audio_frames.is_empty() {
             return Vec::new();
         }
 
-        let mut has_keyframe = false;
-        let mut keyframe_dts = 0;
-        if !self.staged_video_frames.is_empty() && self.staged_video_frames[0].is_keyframe {
-            has_keyframe = true;
-            keyframe_dts = self.staged_video_frames[0].dts;
+        // Split audio at any forward DTS discontinuity so each run gets its own tfdt.
+        let mut output = Vec::new();
+        let mut run_start = 0;
+        let mut first_fragment = true;
+
+        loop {
+            let mut run_end = audio_frames.len();
+            if run_start < audio_frames.len() {
+                for i in (run_start + 1)..audio_frames.len() {
+                    let prev_end = audio_frames[i - 1]
+                        .dts
+                        .saturating_add(audio_frames[i - 1].duration as u64);
+                    if audio_frames[i].dts != prev_end {
+                        run_end = i;
+                        break;
+                    }
+                }
+            }
+
+            let vid = if first_fragment {
+                video_frames.as_slice()
+            } else {
+                &[]
+            };
+            let aud = if run_start < audio_frames.len() {
+                &audio_frames[run_start..run_end]
+            } else {
+                &[]
+            };
+            output.extend_from_slice(&self.build_mp4_fragment(vid, aud));
+            first_fragment = false;
+            run_start = run_end;
+
+            if run_start >= audio_frames.len() {
+                break;
+            }
         }
 
-        if has_keyframe {
+        output
+    }
+
+    fn build_mp4_fragment(&mut self, video_frames: &[Frame], audio_frames: &[Frame]) -> Vec<u8> {
+        if video_frames.is_empty() && audio_frames.is_empty() {
+            return Vec::new();
+        }
+
+        if !video_frames.is_empty() && video_frames[0].is_keyframe {
             self.mfra_ledger.push(MfraEntry {
-                time: keyframe_dts,
+                time: video_frames[0].dts,
                 offset: self.absolute_file_offset,
             });
         }
@@ -1728,7 +2058,7 @@ impl Demuxer {
         let mut video_offset_pos = 0;
         let mut audio_offset_pos = 0;
 
-        if !self.staged_video_frames.is_empty() {
+        if !video_frames.is_empty() {
             let traf = start_box(&mut moof, b"traf");
             let tfhd = start_box(&mut moof, b"tfhd");
             moof.extend_from_slice(&[0x00, 0x02, 0x00, 0x00]);
@@ -1737,17 +2067,17 @@ impl Demuxer {
 
             let tfdt = start_box(&mut moof, b"tfdt");
             moof.extend_from_slice(&[0x01, 0, 0, 0]);
-            moof.extend_from_slice(&self.staged_video_frames[0].dts.to_be_bytes());
+            moof.extend_from_slice(&video_frames[0].dts.to_be_bytes());
             end_box(&mut moof, tfdt);
 
             let trun = start_box(&mut moof, b"trun");
             moof.extend_from_slice(&[0x01, 0x00, 0x0F, 0x01]);
-            moof.extend_from_slice(&(self.staged_video_frames.len() as u32).to_be_bytes());
+            moof.extend_from_slice(&(video_frames.len() as u32).to_be_bytes());
 
             video_offset_pos = moof.len();
             moof.extend_from_slice(&0i32.to_be_bytes());
 
-            for f in &self.staged_video_frames {
+            for f in video_frames {
                 moof.extend_from_slice(&f.duration.to_be_bytes());
                 moof.extend_from_slice(&f.size.to_be_bytes());
                 let flags: u32 = if f.is_keyframe {
@@ -1762,7 +2092,7 @@ impl Demuxer {
             end_box(&mut moof, traf);
         }
 
-        if !self.staged_audio_frames.is_empty() {
+        if !audio_frames.is_empty() {
             let traf = start_box(&mut moof, b"traf");
             let tfhd = start_box(&mut moof, b"tfhd");
             moof.extend_from_slice(&[0x00, 0x02, 0x00, 0x00]);
@@ -1771,35 +2101,46 @@ impl Demuxer {
 
             let tfdt = start_box(&mut moof, b"tfdt");
             moof.extend_from_slice(&[0x01, 0, 0, 0]);
-            moof.extend_from_slice(&self.staged_audio_frames[0].dts.to_be_bytes());
+            moof.extend_from_slice(&audio_frames[0].dts.to_be_bytes());
             end_box(&mut moof, tfdt);
 
             let trun = start_box(&mut moof, b"trun");
-            let has_audio_ctts = self.staged_audio_frames.iter().any(|frame| frame.ctts != 0);
-            moof.extend_from_slice(if has_audio_ctts { &[0x01, 0x00, 0x0B, 0x01] }
-                else { &[0x00, 0x00, 0x03, 0x01] });
-            moof.extend_from_slice(&(self.staged_audio_frames.len() as u32).to_be_bytes());
+            let has_audio_ctts = audio_frames.iter().any(|frame| frame.ctts != 0);
+            moof.extend_from_slice(if has_audio_ctts {
+                &[0x01, 0x00, 0x0B, 0x01]
+            } else {
+                &[0x00, 0x00, 0x03, 0x01]
+            });
+            moof.extend_from_slice(&(audio_frames.len() as u32).to_be_bytes());
 
             audio_offset_pos = moof.len();
             moof.extend_from_slice(&0i32.to_be_bytes());
 
-            for f in &self.staged_audio_frames {
+            for f in audio_frames {
                 moof.extend_from_slice(&f.duration.to_be_bytes());
                 moof.extend_from_slice(&f.size.to_be_bytes());
-                if has_audio_ctts { moof.extend_from_slice(&f.ctts.to_be_bytes()); }
+                if has_audio_ctts {
+                    moof.extend_from_slice(&f.ctts.to_be_bytes());
+                }
             }
             end_box(&mut moof, trun);
-            if !self.needs_transcode && self.audio_codec_id == "A_OPUS" {
+
+            if self.is_opus_output() {
                 let preroll = self.opus_preroll_samples();
-                let mut distances = Vec::with_capacity(self.staged_audio_frames.len());
-                let mut history_samples: u64 = self.audio_roll_history.iter().map(|&n| n as u64).sum();
-                for frame in &self.staged_audio_frames {
+                let mut distances = Vec::with_capacity(audio_frames.len());
+                let mut history_samples: u64 =
+                    self.audio_roll_history.iter().map(|&n| n as u64).sum();
+                for frame in audio_frames {
                     distances.push(-(self.audio_roll_history.len() as i16));
                     let samples = opus_packet_samples(&frame.data).unwrap_or(frame.duration);
                     self.audio_roll_history.push_back(samples);
                     history_samples += samples as u64;
                     while let Some(&first) = self.audio_roll_history.front() {
-                        if self.audio_roll_history.len() <= i16::MAX as usize && history_samples - (first as u64) < preroll { break; }
+                        if self.audio_roll_history.len() <= i16::MAX as usize
+                            && history_samples - (first as u64) < preroll
+                        {
+                            break;
+                        }
                         self.audio_roll_history.pop_front();
                         history_samples -= first as u64;
                     }
@@ -1812,44 +2153,132 @@ impl Demuxer {
         end_box(&mut moof, header);
 
         let moof_size = moof.len();
-        let total_v: u32 = self.staged_video_frames.iter().map(|f| f.size).sum();
-        let total_a: u32 = self.staged_audio_frames.iter().map(|f| f.size).sum();
+        let total_v: u32 = video_frames.iter().map(|f| f.size).sum();
+        let total_a: u32 = audio_frames.iter().map(|f| f.size).sum();
 
         if video_offset_pos > 0 {
-            let offset = (moof_size + 8) as i32;
-            let bytes = offset.to_be_bytes();
-            moof[video_offset_pos..video_offset_pos + 4].copy_from_slice(&bytes);
+            moof[video_offset_pos..video_offset_pos + 4]
+                .copy_from_slice(&((moof_size + 8) as i32).to_be_bytes());
         }
-
         if audio_offset_pos > 0 {
-            let offset = (moof_size + 8 + total_v as usize) as i32;
-            let bytes = offset.to_be_bytes();
-            moof[audio_offset_pos..audio_offset_pos + 4].copy_from_slice(&bytes);
+            moof[audio_offset_pos..audio_offset_pos + 4]
+                .copy_from_slice(&((moof_size + 8 + total_v as usize) as i32).to_be_bytes());
         }
 
-        // Build mdat directly in the final output: no second payload-sized Vec.
         let mut segment = moof;
         segment.reserve(8 + total_v as usize + total_a as usize);
         write_box_header(&mut segment, b"mdat", 8 + total_v + total_a);
-        for f in &self.staged_video_frames {
+        for f in video_frames {
             segment.extend_from_slice(&f.data);
         }
-        for f in &self.staged_audio_frames {
+        for f in audio_frames {
             segment.extend_from_slice(&f.data);
         }
-        self.staged_video_frames.clear();
-        self.staged_audio_frames.clear();
-        self.staged_media_bytes = 0;
 
         self.absolute_file_offset += segment.len() as u64;
-
         segment
     }
 }
 
 // --- FFI DEMUXER EXPORTS ---
 #[no_mangle]
-pub extern "C" fn demuxer_audio_timing_version() -> u32 { 1 }
+pub extern "C" fn demuxer_audio_timing_version() -> u32 {
+    3
+}
+
+/// 0 = AAC, 1 = Opus
+#[no_mangle]
+pub extern "C" fn demuxer_set_output_audio_codec(ptr: *mut Demuxer, codec: u8) {
+    if ptr.is_null() {
+        return;
+    }
+    let demuxer = unsafe { &mut *ptr };
+    demuxer.output_audio_format = match codec {
+        1 => NativeAudioFormat::Opus,
+        _ => NativeAudioFormat::Aac,
+    };
+}
+
+#[no_mangle]
+pub extern "C" fn demuxer_set_target_sample_rate(ptr: *mut Demuxer, sample_rate: u32) {
+    if ptr.is_null() {
+        return;
+    }
+    let demuxer = unsafe { &mut *ptr };
+    demuxer.output_audio_sample_rate = sample_rate;
+}
+
+#[no_mangle]
+pub extern "C" fn demuxer_set_output_audio_description(
+    ptr: *mut Demuxer,
+    desc_ptr: *const u8,
+    desc_len: usize,
+) -> bool {
+    if ptr.is_null() || desc_ptr.is_null() || desc_len == 0 {
+        return false;
+    }
+    let demuxer = unsafe { &mut *ptr };
+    let head = unsafe { std::slice::from_raw_parts(desc_ptr, desc_len) };
+    if native_audio_format("A_OPUS", head).is_none() {
+        return false;
+    }
+    demuxer.output_opus_pre_skip = u16::from_le_bytes([head[10], head[11]]);
+    demuxer.output_opus_head = head.to_vec();
+    true
+}
+
+/// Returns >0 (samples appended), 0 (tail padding past end_dts skipped),
+/// or -1 (invalid pointer, empty data, or malformed Opus TOC).
+/// Pass `end_dts = -1` mid-stream to disable tail trimming.
+#[no_mangle]
+pub extern "C" fn demuxer_append_opus(
+    ptr: *mut Demuxer,
+    opus_ptr: *const u8,
+    opus_len: usize,
+    pts: i64,
+    end_dts: i64,
+) -> i32 {
+    if ptr.is_null() || opus_ptr.is_null() || opus_len == 0 {
+        return -1;
+    }
+    let demuxer = unsafe { &mut *ptr };
+    let opus_data = unsafe { std::slice::from_raw_parts(opus_ptr, opus_len) }.to_vec();
+    let Some(packet_samples) = opus_packet_samples(&opus_data) else {
+        return -1;
+    };
+
+    // 5 ms tolerance at 48 kHz absorbs microsecond rounding without hiding real gaps.
+    // Clamp backward jumps to `next` so fragment timestamps stay monotonic in MSE.
+    const OPUS_PTS_RESYNC_SAMPLES: u64 = 240;
+    let target_dts = pts.max(0) as u64;
+    let dts = match demuxer.encoded_audio_next_dts {
+        None => target_dts,
+        Some(next) if target_dts > next.saturating_add(OPUS_PTS_RESYNC_SAMPLES) => target_dts,
+        Some(next) => next,
+    };
+
+    let duration = if end_dts >= 0 {
+        let remaining = (end_dts as i128) - (dts as i128);
+        if remaining <= 0 {
+            return 0;
+        }
+        remaining.min(packet_samples as i128) as u32
+    } else {
+        packet_samples
+    };
+
+    demuxer.encoded_audio_next_dts = Some(dts + duration as u64);
+    demuxer.staged_audio_frames.push(Frame {
+        size: opus_len as u32,
+        data: opus_data,
+        is_keyframe: true,
+        dts,
+        duration,
+        ctts: 0, // Priming is signaled via dOps.PreSkip + elst.media_time
+    });
+    demuxer.staged_media_bytes = demuxer.staged_media_bytes.saturating_add(opus_len);
+    duration as i32
+}
 
 #[no_mangle]
 pub extern "C" fn demuxer_set_target_channels(ptr: *mut Demuxer, channels: u16) {
@@ -1935,16 +2364,26 @@ pub extern "C" fn demuxer_init(ptr: *mut Demuxer, chunk_ptr: *const u8, chunk_le
 // JavaScript must read this immediately and must NOT call free_string on it.
 #[no_mangle]
 pub extern "C" fn demuxer_get_last_error(ptr: *const Demuxer) -> *const c_char {
-    if ptr.is_null() { return std::ptr::null(); }
+    if ptr.is_null() {
+        return std::ptr::null();
+    }
     let demuxer = unsafe { &*ptr };
-    demuxer.last_error.as_ref().map_or(std::ptr::null(), |message| message.as_ptr())
+    demuxer
+        .last_error
+        .as_ref()
+        .map_or(std::ptr::null(), |message| message.as_ptr())
 }
 
 #[no_mangle]
 pub extern "C" fn demuxer_should_emit_segment(
-    ptr: *const Demuxer, max_frames: usize, max_duration_ms: u32, max_bytes: usize,
+    ptr: *const Demuxer,
+    max_frames: usize,
+    max_duration_ms: u32,
+    max_bytes: usize,
 ) -> bool {
-    if ptr.is_null() { return false; }
+    if ptr.is_null() {
+        return false;
+    }
     unsafe { &*ptr }.should_emit_segment(max_frames, max_duration_ms, max_bytes)
 }
 
@@ -2119,7 +2558,9 @@ fn write_roll_groups(w: &mut Vec<u8>, distances: &[i16], fragment: bool) {
     w.extend_from_slice(b"roll");
     w.extend_from_slice(&2u32.to_be_bytes());
     w.extend_from_slice(&(distances.len() as u32).to_be_bytes());
-    for distance in distances { w.extend_from_slice(&distance.to_be_bytes()); }
+    for distance in distances {
+        w.extend_from_slice(&distance.to_be_bytes());
+    }
     end_box(w, sgpd);
     let sbgp = start_box(w, b"sbgp");
     w.extend_from_slice(&[0; 4]);
@@ -2237,8 +2678,10 @@ mod parse_chunk_tests {
     use super::*;
 
     fn hevc_private() -> Vec<u8> {
-        let mut private = vec![1, 2, 0x20, 0, 0, 0, 0x90, 0, 0, 0, 0, 0, 120,
-            0xf0, 0, 0xfc, 0xfd, 0xfa, 0xfa, 0, 0, 0x0f, 3];
+        let mut private = vec![
+            1, 2, 0x20, 0, 0, 0, 0x90, 0, 0, 0, 0, 0, 120, 0xf0, 0, 0xfc, 0xfd, 0xfa, 0xfa, 0, 0,
+            0x0f, 3,
+        ];
         for kind in 32..=34 {
             private.extend_from_slice(&[kind, 0, 1, 0, 3, kind << 1, 1, 0xaa]);
         }
@@ -2251,18 +2694,24 @@ mod parse_chunk_tests {
         let config = HevcConfig::parse(&private).unwrap();
         assert_eq!(config.codec_string, "hvc1.2.4.L120.90");
         assert_eq!(config.sample_entry(), b"hvc1");
-        for index in [23, 31, 39] { assert_eq!(config.data[index] & 0x80, 0x80); }
+        for index in [23, 31, 39] {
+            assert_eq!(config.data[index] & 0x80, 0x80);
+        }
         let mut high_tier = private.clone();
         high_tier[1] = 0xa2; // Profile space B, high tier, Main 10.
         high_tier[11] = 1;
-        assert_eq!(HevcConfig::parse(&high_tier).unwrap().codec_string,
-            "hvc1.B2.4.H120.90.00.00.00.00.01");
+        assert_eq!(
+            HevcConfig::parse(&high_tier).unwrap().codec_string,
+            "hvc1.B2.4.H120.90.00.00.00.00.01"
+        );
         let mut incomplete = private[..39].to_vec();
         incomplete[22] = 2; // No PPS: do not advertise hvc1.
         let config = HevcConfig::parse(&incomplete).unwrap();
         assert_eq!(config.codec_string, "hev1.2.4.L120.90");
         assert_eq!(config.sample_entry(), b"hev1");
-        for length in 0..private.len() { assert!(HevcConfig::parse(&private[..length]).is_err()); }
+        for length in 0..private.len() {
+            assert!(HevcConfig::parse(&private[..length]).is_err());
+        }
     }
 
     #[test]
@@ -2277,7 +2726,9 @@ mod parse_chunk_tests {
                 [length[4 - length_size as usize..].to_vec(), nal.to_vec()].concat()
             };
             let mut sample = Vec::new();
-            for parameter in &config.parameter_sets { sample.extend(prefix(parameter)); }
+            for parameter in &config.parameter_sets {
+                sample.extend(prefix(parameter));
+            }
             sample.extend(prefix(&frame));
             let expected = prefix(&frame);
             assert_eq!(config.package_sample(&sample).unwrap(), expected);
@@ -2298,8 +2749,9 @@ mod parse_chunk_tests {
 
     fn ebml_element(id: &[u8], payload: &[u8]) -> Vec<u8> {
         let mut bytes = id.to_vec();
-        if payload.len() < 127 { bytes.push(0x80 | payload.len() as u8); }
-        else {
+        if payload.len() < 127 {
+            bytes.push(0x80 | payload.len() as u8);
+        } else {
             assert!(payload.len() < 16383);
             bytes.extend_from_slice(&(0x4000u16 | payload.len() as u16).to_be_bytes());
         }
@@ -2311,7 +2763,10 @@ mod parse_chunk_tests {
         let mut video = element(0xD7, &[1]);
         video.extend(element(0x83, &[1]));
         video.extend(element(0x86, b"V_MPEG4/ISO/AVC"));
-        video.extend(ebml_element(&[0x63, 0xA2], &[1, 0x42, 0, 0x1e, 0xff, 0xe0, 0]));
+        video.extend(ebml_element(
+            &[0x63, 0xA2],
+            &[1, 0x42, 0, 0x1e, 0xff, 0xe0, 0],
+        ));
         let mut audio = element(0xD7, &[2]);
         audio.extend(element(0x83, &[2]));
         audio.extend(ebml_element(&[0x86], codec));
@@ -2330,12 +2785,15 @@ mod parse_chunk_tests {
     fn dts_initializes_decoder_and_uses_aac_output() {
         let header = header_with_audio(b"A_DTS", &[]);
         let info = get_mkv_info_fast_json(header.as_ptr(), header.len());
-        let metadata: serde_json::Value = unsafe {
-            serde_json::from_str(CStr::from_ptr(info).to_str().unwrap()).unwrap()
-        };
+        let metadata: serde_json::Value =
+            unsafe { serde_json::from_str(CStr::from_ptr(info).to_str().unwrap()).unwrap() };
         free_string(info);
-        let audio = metadata["tracks"].as_array().unwrap().iter()
-            .find(|track| track["codec_id"] == "A_DTS").unwrap();
+        let audio = metadata["tracks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|track| track["codec_id"] == "A_DTS")
+            .unwrap();
         assert_eq!(audio["codec_string"], "dts");
         assert_eq!(audio["native_mp4"], false);
 
@@ -2353,7 +2811,10 @@ mod parse_chunk_tests {
     fn native_opus_and_flac_get_their_own_mp4_sample_entries() {
         let mut opus = b"OpusHead".to_vec();
         opus.extend_from_slice(&[1, 2, 0x38, 0x01, 0x80, 0xbb, 0, 0, 0, 0, 0]);
-        assert_eq!(native_audio_format("A_OPUS", &opus), Some(NativeAudioFormat::Opus));
+        assert_eq!(
+            native_audio_format("A_OPUS", &opus),
+            Some(NativeAudioFormat::Opus)
+        );
         let mut demuxer = Demuxer::new(1, 2, 1920, 1080, 0.0, "V_MPEG4/ISO/AVC".into());
         demuxer.needs_transcode = false;
         let init = demuxer.init(&header_with_audio(b"A_OPUS", &opus)).unwrap();
@@ -2362,8 +2823,12 @@ mod parse_chunk_tests {
         assert!(!init.windows(4).any(|tag| tag == b"esds"));
         assert_eq!(opus_packet_samples(&[0x09, 0]), Some(1920));
         demuxer.staged_audio_frames.push(Frame {
-            data: vec![0x09, 0], size: 2, is_keyframe: true, dts: 0,
-            duration: 1920, ctts: 0,
+            data: vec![0x09, 0],
+            size: 2,
+            is_keyframe: true,
+            dts: 0,
+            duration: 1920,
+            ctts: 0,
         });
         let fragment = demuxer.get_mp4_segment();
         let trun = fragment.windows(4).position(|tag| tag == b"trun").unwrap();
@@ -2374,7 +2839,10 @@ mod parse_chunk_tests {
         let mut stream_info = [0u8; 34];
         stream_info[10..14].copy_from_slice(&[0x0b, 0xb8, 0x02, 0xf0]);
         flac.extend_from_slice(&stream_info);
-        assert_eq!(native_audio_format("A_FLAC", &flac), Some(NativeAudioFormat::Flac));
+        assert_eq!(
+            native_audio_format("A_FLAC", &flac),
+            Some(NativeAudioFormat::Flac)
+        );
         let mut demuxer = Demuxer::new(1, 2, 1920, 1080, 0.0, "V_MPEG4/ISO/AVC".into());
         demuxer.needs_transcode = false;
         let init = demuxer.init(&header_with_audio(b"A_FLAC", &flac)).unwrap();
@@ -2383,8 +2851,12 @@ mod parse_chunk_tests {
         assert!(!init.windows(4).any(|tag| tag == b"esds"));
         assert_eq!(flac_frame_samples(&[0xff, 0xf8, 0xc0, 0, 0, 0]), Some(4096));
         demuxer.staged_audio_frames.push(Frame {
-            data: vec![0xff, 0xf8, 0xc0, 0, 0, 0], size: 6, is_keyframe: true, dts: 0,
-            duration: 4096, ctts: 0,
+            data: vec![0xff, 0xf8, 0xc0, 0, 0, 0],
+            size: 6,
+            is_keyframe: true,
+            dts: 0,
+            duration: 4096,
+            ctts: 0,
         });
         let fragment = demuxer.get_mp4_segment();
         let trun = fragment.windows(4).position(|tag| tag == b"trun").unwrap();
@@ -2403,7 +2875,9 @@ mod parse_chunk_tests {
         payload.extend(simple_block(&[1]));
         // Thirty 20 ms packets cross the 500 ms clock-reconciliation threshold.
         let mut block = vec![0x82, 0, 0, 0x84, 29];
-        for _ in 0..30 { block.extend_from_slice(&[0x08, 0]); }
+        for _ in 0..30 {
+            block.extend_from_slice(&[0x08, 0]);
+        }
         payload.extend(element(0xA3, &block));
         demuxer.parse_chunk(&cluster(&payload, false), true);
 
@@ -2441,7 +2915,9 @@ mod parse_chunk_tests {
 
         let packet = [0xff, 0xf8, 0xc0, 0, 0, 0];
         let mut block = vec![0x82, 0, 0, 0x84, 7];
-        for _ in 0..8 { block.extend_from_slice(&packet); }
+        for _ in 0..8 {
+            block.extend_from_slice(&packet);
+        }
         let mut payload = element(0xE7, &[0]);
         payload.extend(element(0xA3, &block));
         demuxer.parse_chunk(&cluster(&payload, false), true);
@@ -2659,7 +3135,9 @@ mod parse_chunk_tests {
         let mut payload = element(0xE7, &[0]);
         // Fixed lacing: fifty 20 ms Opus packets in a single block.
         let mut block = vec![0x82, 0, 0, 0x84, 49];
-        for _ in 0..50 { block.extend_from_slice(&[0x08, 0]); }
+        for _ in 0..50 {
+            block.extend_from_slice(&[0x08, 0]);
+        }
         payload.extend(element(0xA3, &block));
         demuxer.parse_chunk(&cluster(&payload, false), true);
         assert!(!demuxer.parse_failed);
@@ -2710,15 +3188,26 @@ mod parse_chunk_tests {
             demuxer.initialized = true;
             demuxer.audio_codec_id = "A_OPUS".into();
             let mut block = vec![0x82, 0, 0, 0x84, 2];
-            for _ in 0..3 { block.extend_from_slice(&[0xf8, 0xff, 0xfe]); }
+            for _ in 0..3 {
+                block.extend_from_slice(&[0xf8, 0xff, 0xfe]);
+            }
             let mut group = element(0xA1, &block);
             group.extend(ebml_element(&[0x75, 0xA2], &padding_ns.to_be_bytes()));
             demuxer.parse_chunk(&cluster(&element(0xA0, &group), false), true);
             assert!(!demuxer.parse_failed);
-            let trims: Vec<_> = demuxer.raw_audio_queue.iter()
-                .map(|packet| (packet.trim_start, packet.trim_end)).collect();
-            assert_eq!(trims, if padding_ns < 0 { vec![(960, 0), (480, 0), (0, 0)] }
-                else { vec![(0, 0), (0, 480), (0, 960)] });
+            let trims: Vec<_> = demuxer
+                .raw_audio_queue
+                .iter()
+                .map(|packet| (packet.trim_start, packet.trim_end))
+                .collect();
+            assert_eq!(
+                trims,
+                if padding_ns < 0 {
+                    vec![(960, 0), (480, 0), (0, 0)]
+                } else {
+                    vec![(0, 0), (0, 480), (0, 960)]
+                }
+            );
         }
     }
 
@@ -2747,16 +3236,23 @@ mod parse_chunk_tests {
                 let trun = segment.windows(4).position(|t| t == b"trun").unwrap();
                 for (index, &time) in batch.iter().enumerate() {
                     let sample = trun + 16 + index * 16;
-                    let duration = u32::from_be_bytes(segment[sample..sample + 4].try_into().unwrap());
-                    let offset = i32::from_be_bytes(segment[sample + 12..sample + 16].try_into().unwrap());
-                    assert_eq!(dts as i64 + offset as i64, (start_ms as i64 + time as i64) * 90);
+                    let duration =
+                        u32::from_be_bytes(segment[sample..sample + 4].try_into().unwrap());
+                    let offset =
+                        i32::from_be_bytes(segment[sample + 12..sample + 16].try_into().unwrap());
+                    assert_eq!(
+                        dts as i64 + offset as i64,
+                        (start_ms as i64 + time as i64) * 90
+                    );
                     dts += duration as u64;
                 }
                 next_dts = dts;
             }
             demuxer.reset();
             demuxer.current_cluster_time = 90_000;
-            demuxer.stage_media_block(&[0x81, 0, 0, 0x80, 1], true, 0).unwrap();
+            demuxer
+                .stage_media_block(&[0x81, 0, 0, 0x80, 1], true, 0)
+                .unwrap();
             assert_eq!(demuxer.staged_video_frames[0].dts, 90_000 * 90);
         }
     }
@@ -2787,14 +3283,29 @@ pub extern "C" fn demuxer_get_last_audio_dts(ptr: *mut Demuxer) -> u64 {
 #[no_mangle]
 pub extern "C" fn demuxer_decode_next_audio_frame(ptr: *mut Demuxer) -> i32 {
     let demuxer = unsafe { &mut *ptr };
+    let src_rate = demuxer.audio_sample_rate as i128;
+    let out_rate = demuxer.effective_audio_sample_rate() as i128;
 
-    // Zero samples can mean codec delay; keep feeding queued packets.
     while let Some(packet) = demuxer.raw_audio_queue.pop_front() {
         let frame = packet.frame;
-        let pts = frame.dts as i64 - demuxer.audio_delay_samples as i64;
-        let samples = unsafe { decode_audio(frame.data.as_ptr(), frame.data.len() as i32,
-            pts, packet.trim_start, packet.trim_end) };
-        if samples < 0 { return samples; }
+        let raw_pts = frame.dts as i64 - demuxer.audio_delay_samples as i64;
+        let pts = if src_rate > 0 && out_rate > 0 && src_rate != out_rate {
+            ((raw_pts as i128 * out_rate) / src_rate) as i64
+        } else {
+            raw_pts
+        };
+        let samples = unsafe {
+            decode_audio(
+                frame.data.as_ptr(),
+                frame.data.len() as i32,
+                pts,
+                packet.trim_start,
+                packet.trim_end,
+            )
+        };
+        if samples < 0 {
+            return samples;
+        }
         if samples > 0 {
             demuxer.last_audio_dts = unsafe { get_decoded_audio_dts() }.max(0) as u64;
             return samples;
@@ -2806,7 +3317,9 @@ pub extern "C" fn demuxer_decode_next_audio_frame(ptr: *mut Demuxer) -> i32 {
 #[no_mangle]
 pub extern "C" fn demuxer_flush_audio(ptr: *mut Demuxer) -> i32 {
     let demuxer = unsafe { &mut *ptr };
-    if !demuxer.needs_transcode { return 0; }
+    if !demuxer.needs_transcode {
+        return 0;
+    }
     let samples = unsafe { flush_audio() };
     if samples > 0 {
         demuxer.last_audio_dts = unsafe { get_decoded_audio_dts() }.max(0) as u64;
@@ -2833,7 +3346,9 @@ pub extern "C" fn demuxer_append_aac(
     duration: u32,
 ) {
     let demuxer = unsafe { &mut *ptr };
-    if duration == 0 { return; }
+    if duration == 0 {
+        return;
+    }
     let dts = demuxer.encoded_audio_next_dts.unwrap_or(pts.max(0) as u64);
     demuxer.encoded_audio_next_dts = Some(dts + duration as u64);
 

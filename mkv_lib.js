@@ -654,7 +654,7 @@ function patchSegmentToUnknown(buffer) {
 class Demuxer {
     // Allocate wasm memory to convert the js codec string
     constructor(videoId, audioId, width, height, duration, codecId) {
-        if (wasm._demuxer_audio_timing_version?.() !== 1)
+        if (wasm._demuxer_audio_timing_version?.() !== 3)
             throw new Error('Rebuild and deploy streaming-engine.js and streaming_engine.wasm together: incompatible audio timing API.');
         const encoder = new TextEncoder();
         const codecBytes = encoder.encode(codecId + "\0");
@@ -749,7 +749,7 @@ class Demuxer {
         if (errorPtr) {
             const detail = wasm.UTF8ToString(errorPtr);
             const error = new Error(`Rust cluster parsing failed: ${detail}`);
-            error.requiresAudioTranscode = detail.startsWith('Native audio trimming requires AAC conversion:');
+            error.requiresAudioTranscode = detail.startsWith('Native audio trimming requires conversion:');
             throw error;
         }
     }
@@ -792,6 +792,65 @@ class CoreEngine {
 
     log(msg) { console.log("Engine:", msg); }
 
+    _debugVideoSegment(data) {
+        const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+        const boxes = function* (start, end) {
+            for (let p = start; p + 8 <= end;) {
+                const size = view.getUint32(p);
+                if (size < 8 || p + size > end) return;
+                yield { type: view.getUint32(p + 4), moofStart: p, start: p + 8, end: p + size };
+                p += size;
+            }
+        };
+        const priv = this.videoTrack?.codec_private;
+        const nalLenSize = priv?.length > 4 ? (priv[4] & 3) + 1 : 4;
+        let foundVideo = false;
+        for (const moof of boxes(0, data.length)) {
+            if (moof.type !== 0x6d6f6f66) continue;
+            for (const traf of boxes(moof.start, moof.end)) {
+                if (traf.type !== 0x74726166) continue;
+                const children = [...boxes(traf.start, traf.end)];
+                const tfhd = children.find(b => b.type === 0x74666864);
+                const tfdt = children.find(b => b.type === 0x74666474);
+                if (!tfhd || !tfdt || view.getUint32(tfhd.start + 4) !== 1) continue;
+                const run = children.find(b => b.type === 0x7472756e);
+                if (!run || view.getUint32(run.start) !== 0x01000f01) continue;
+                foundVideo = true;
+                const baseDts = Number(view.getBigUint64(tfdt.start + 4));
+                const count = view.getUint32(run.start + 4);
+                let curDts = baseDts;
+                let dataPos = moof.moofStart + view.getInt32(run.start + 8);
+                let pts0 = null;
+                const samples = [];
+                for (let i = 0; i < count; i++) {
+                    const entry = run.start + 12 + i * 16;
+                    const dur = view.getUint32(entry);
+                    const sz = view.getUint32(entry + 4);
+                    const fl = view.getUint32(entry + 8);
+                    const ct = view.getInt32(entry + 12);
+                    const pts = curDts + ct;
+                    if (pts0 === null) pts0 = pts;
+                    if (i < 8) {
+                        const nals = [];
+                        const end = Math.min(data.length, dataPos + sz);
+                        for (let p = dataPos; p + nalLenSize < end && nals.length < 10;) {
+                            let len = 0;
+                            for (let j = 0; j < nalLenSize; j++) len = (len * 256) + data[p + j];
+                            if (len <= 0 || p + nalLenSize + len > end) break;
+                            nals.push(data[p + nalLenSize] & 0x1f);
+                            p += nalLenSize + len;
+                        }
+                        samples.push({ i, isKey: !(fl & 0x10000), sz, ptsOffsetMs: +(((pts - pts0) / 90).toFixed(1)), nals });
+                    }
+                    curDts += dur;
+                    dataPos += sz;
+                }
+                console.log('[SeekDebug]', { target: this.video?.currentTime, dts: baseDts / 90000, count, samples });
+            }
+        }
+        if (!foundVideo) console.log('[SeekDebug] audio-only first fragment!', { target: this.video?.currentTime, bytes: data.length });
+    }
+
     _reportError(error, context) {
         if (this._destroying || this._streamError) return;
         this._streamError = error;
@@ -827,13 +886,64 @@ class CoreEngine {
             parseCalls: 0, parsedBytes: 0, parseMs: 0,
             maxParseMs: 0, parseYields: 0, segments: 0, segmentBytes: 0, maxSegmentBytes: 0
         };
+        this._lockedTranscodeConfig = null;
+        this._lockedOpusHead = null;
+        this.transcodeCodec = null;
+        this.transcodeMimeCodec = 'mp4a.40.2';
+        this.encoderSampleRate = 48000;
     }
 
     getPerformanceStats() {
         return { ...this._performanceStats, network: { ...this.sourceInput?.stats } };
     }
 
-    async _bootAudioEncoder(targetAudioTrack) {
+    async _probeOpusDescription(config) {
+        let description = null;
+        let probeError = null;
+        const probe = new AudioEncoder({
+            output: (_chunk, metadata) => {
+                const raw = metadata?.decoderConfig?.description;
+                if (raw && !description) {
+                    description = raw instanceof Uint8Array
+                        ? raw.slice()
+                        : new Uint8Array(raw.buffer || raw, raw.byteOffset || 0, raw.byteLength);
+                }
+            },
+            error: (e) => { probeError = e; }
+        });
+        try {
+            probe.configure(config);
+            const frames = 960; // 20 ms at 48 kHz
+            const silence = new Float32Array(frames * config.numberOfChannels);
+            const data = new AudioData({
+                format: 'f32-planar',
+                sampleRate: config.sampleRate,
+                numberOfChannels: config.numberOfChannels,
+                numberOfFrames: frames,
+                timestamp: 0,
+                data: silence
+            });
+            try { probe.encode(data); } finally { data.close(); }
+            await probe.flush();
+            if (probeError) throw probeError;
+        } finally {
+            if (probe.state !== 'closed') {
+                try { probe.close(); } catch (_) { }
+            }
+        }
+        return description;
+    }
+
+    _isValidOpusHead(head, expectedChannels) {
+        if (!head || head.length < 19) return false;
+        const isOpusHead = head[0] === 0x4f && head[1] === 0x70 && head[2] === 0x75 && head[3] === 0x73 &&
+            head[4] === 0x48 && head[5] === 0x65 && head[6] === 0x61 && head[7] === 0x64;
+        if (!isOpusHead || head[8] !== 1 || head[9] !== expectedChannels) return false;
+        if (head[18] === 0) return head[9] <= 2;
+        return head.length >= 21 + head[9] && head[19] > 0 && head[20] <= head[19];
+    }
+
+    async _bootAudioEncoder(targetAudioTrack, videoTrack = this.videoTrack, { avoidCodec = null } = {}) {
         if (!targetAudioTrack) throw new Error('Missing audio track.');
         if (typeof AudioEncoder !== 'function') {
             throw new Error('This browser does not support the WebCodecs AudioEncoder API.');
@@ -841,90 +951,186 @@ class CoreEngine {
         const generation = ++this._audioGeneration;
         const demuxer = this.demuxer;
         this._encoderError = null;
+        this._audioPcmFirstDts = null;
         this._audioPcmEndDts = null;
+        this._opusTimestampShift = null;
+        this._opusMetadataChecked = false;
+        this._audioFlushing = false;
         if (this.audioEncoder && this.audioEncoder.state !== 'closed') {
             try { this.audioEncoder.close(); } catch (e) { }
         }
 
-        const currentSampleRate = Math.round(targetAudioTrack.sample_rate || 48000);
+        const sourceSampleRate = Math.round(targetAudioTrack.sample_rate || 48000);
         const originalChannels = targetAudioTrack.channels;
+        const videoCodec = videoTrack?.codec_string;
 
-        // 1. Build the Negotiation Queue based on your rules
-        const configsToTry = [];
-
-        // Only try 6 channels if the original file actually has 6 or more
-        if (originalChannels >= 6) {
-            configsToTry.push({ channels: 6, vbr: true, bitrate: 192000 }); // 1. 6-Ch VBR
-            configsToTry.push({ channels: 6, vbr: false, bitrate: 192000 }); // 2. 6-Ch CBR
+        if (avoidCodec && this._lockedTranscodeConfig?.id === avoidCodec) {
+            this._lockedTranscodeConfig = null;
+            this._lockedOpusHead = null;
         }
 
-        // Always queue Stereo as the smart fallback (or primary if source < 6)
-        configsToTry.push({ channels: 2, vbr: true, bitrate: 128000 });  // 3. 2-Ch VBR
-        configsToTry.push({ channels: 2, vbr: false, bitrate: 128000 }); // 4. 2-Ch CBR
+        // Reuse locked config on seeks/recording so the stream codec never changes mid-file.
+        let chosen = this._lockedTranscodeConfig || null;
+        let opusHead = this._lockedOpusHead || null;
 
-        let finalConfig = null;
-        let finalChannels = 2;
+        if (!chosen) {
+            const candidates = [
+                { id: 'aac', encoderCodec: 'mp4a.40.2', mseCodec: 'mp4a.40.2', sampleRate: sourceSampleRate, bitrate6ch: 192000, bitrate2ch: 128000 },
+                { id: 'opus', encoderCodec: 'opus', mseCodec: 'opus', sampleRate: 48000, bitrate6ch: 192000, bitrate2ch: 128000 },
+            ].filter(cand => cand.id !== avoidCodec);
 
-        // 2. Find an AAC configuration the browser accepts.
-        for (const test of configsToTry) {
-            const config = {
-                codec: 'mp4a.40.2',
-                sampleRate: currentSampleRate,
-                numberOfChannels: test.channels,
-                bitrate: test.bitrate,
-                bitrateMode: test.vbr ? "variable" : "constant"
-            };
+            for (const cand of candidates) {
+                if (videoCodec && !isMseTypeSupported(`video/mp4; codecs="${videoCodec}, ${cand.mseCodec}"`)) {
+                    continue;
+                }
+                const profiles = [];
+                if (originalChannels >= 6) {
+                    profiles.push({ channels: 6, vbr: true, bitrate: cand.bitrate6ch });
+                    profiles.push({ channels: 6, vbr: false, bitrate: cand.bitrate6ch });
+                }
+                profiles.push({ channels: 2, vbr: true, bitrate: cand.bitrate2ch });
+                profiles.push({ channels: 2, vbr: false, bitrate: cand.bitrate2ch });
 
-            const support = await probeAudioEncoderConfig(config);
-            if (support.supported) {
-                this.log(`Encoder supports ${test.channels} channels (${test.vbr ? 'VBR' : 'CBR'}).`);
-                finalConfig = config;
-                finalChannels = test.channels;
-                break;
+                for (const test of profiles) {
+                    const config = {
+                        codec: cand.encoderCodec, // keep cand.encoderCodec
+                        sampleRate: cand.sampleRate,
+                        numberOfChannels: test.channels,
+                        bitrate: test.bitrate,
+                        bitrateMode: test.vbr ? 'variable' : 'constant'
+                    };
+                    const support = await probeAudioEncoderConfig(config);
+                    if (generation !== this._audioGeneration || this.demuxer !== demuxer || !demuxer?.ptr) return;
+                    if (!support.supported) continue;
+
+                    if (cand.id === 'opus') {
+                        let probedHead = null;
+                        try {
+                            probedHead = await this._probeOpusDescription(config);
+                        } catch (err) {
+                            console.warn(`Opus probe failed for ${test.channels}ch (${test.vbr ? 'VBR' : 'CBR'}):`, err);
+                        }
+                        if (generation !== this._audioGeneration || this.demuxer !== demuxer || !demuxer?.ptr) return;
+                        if (!this._isValidOpusHead(probedHead, test.channels)) {
+                            console.warn(`Skipping Opus ${test.channels}ch (${test.vbr ? 'VBR' : 'CBR'}): missing or invalid OpusHead.`);
+                            continue;
+                        }
+                        opusHead = probedHead;
+                    }
+
+                    this.log(`Encoder supports ${cand.id.toUpperCase()} ${test.channels}ch (${test.vbr ? 'VBR' : 'CBR'}) @ ${cand.sampleRate} Hz.`);
+                    chosen = { id: cand.id, mseCodec: cand.mseCodec, sampleRate: cand.sampleRate, channels: test.channels, config };
+                    break;
+                }
+                if (chosen) break;
             }
         }
 
-        if (!finalConfig) throw new Error('This browser has no supported AAC encoder configuration.');
-        if (generation !== this._audioGeneration) return;
-
-        this.encoderChannels = finalChannels;
-
-        // 4. Beam the final decision down to Rust so it downmixes perfectly
-        if (this.demuxer && this.demuxer.ptr) {
-            wasm._demuxer_set_target_channels(this.demuxer.ptr, this.encoderChannels);
+        if (!chosen) {
+            throw new Error(avoidCodec
+                ? `This browser has no supported fallback audio encoder other than ${avoidCodec.toUpperCase()}.`
+                : 'This browser has no supported AAC or Opus encoder configuration.');
+        }
+        if (generation !== this._audioGeneration || this.demuxer !== demuxer || !demuxer?.ptr) return;
+        if (chosen.id === 'opus' && !opusHead) {
+            throw new Error('Opus encoder did not return a valid OpusHead description.');
         }
 
-        // Configure the browser audio encoder
+        this.transcodeCodec = chosen.id;
+        this.transcodeMimeCodec = chosen.mseCodec;
+        this.encoderSampleRate = chosen.sampleRate;
+        this.encoderChannels = chosen.channels;
+        this._lockedTranscodeConfig = chosen;
+        this._lockedOpusHead = opusHead;
+
+        wasm._demuxer_set_target_channels(demuxer.ptr, this.encoderChannels);
+        wasm._demuxer_set_target_sample_rate(demuxer.ptr, this.encoderSampleRate);
+        wasm._demuxer_set_output_audio_codec(demuxer.ptr, chosen.id === 'opus' ? 1 : 0);
+        if (chosen.id === 'opus' && opusHead) {
+            const descPtr = wasm._alloc_memory(opusHead.length);
+            new Uint8Array(getWasmMemory(), descPtr, opusHead.length).set(opusHead);
+            const ok = wasm._demuxer_set_output_audio_description(demuxer.ptr, descPtr, opusHead.length);
+            wasm._free_memory(descPtr, opusHead.length);
+            if (!ok) throw new Error('Rust rejected the encoder OpusHead description.');
+        }
+
+        const outRate = this.encoderSampleRate;
+        const isOpus = chosen.id === 'opus';
+        const expectedPreSkip = isOpus ? (opusHead[10] | (opusHead[11] << 8)) : 0;
+
         this.audioEncoder = new AudioEncoder({
-            output: (chunk) => {
+            output: (chunk, metadata) => {
                 if (generation !== this._audioGeneration || this.demuxer !== demuxer || !demuxer.ptr) return;
                 try {
                     if (chunk.byteLength > this._aacCapacity) {
                         const capacity = Math.max(8192, chunk.byteLength, this._aacCapacity * 2);
                         const ptr = wasm._alloc_memory(capacity);
-                        if (!ptr) throw new Error('Unable to allocate AAC staging buffer.');
+                        if (!ptr) throw new Error('Unable to allocate encoded audio staging buffer.');
                         if (this._aacPtr) wasm._free_memory(this._aacPtr, this._aacCapacity);
                         this._aacPtr = ptr;
                         this._aacCapacity = capacity;
                     }
                     chunk.copyTo(new Uint8Array(getWasmMemory(), this._aacPtr, chunk.byteLength));
-                    const pts = Math.round(chunk.timestamp * currentSampleRate / 1000000);
-                    const packetSamples = Math.round((chunk.duration ?? 1024 * 1000000 / currentSampleRate)
-                        * currentSampleRate / 1000000);
-                    const duration = Math.max(0, Math.min(packetSamples,
-                        (this._audioPcmEndDts ?? pts + packetSamples) - pts));
-                    // Retain negative priming timestamps; the MP4 writer gives
-                    // them signed composition offsets instead of duplicate DTS=0.
-                    if (duration) wasm._demuxer_append_aac(demuxer.ptr,
-                        this._aacPtr, chunk.byteLength, BigInt(pts), duration);
-                    this.audioFramesOut++;
+                    const rawPts = Math.round(chunk.timestamp * outRate / 1000000);
+
+                    if (isOpus) {
+                        // Verify live encoder pre_skip matches the probed OpusHead once metadata arrives.
+                        if (!this._opusMetadataChecked && metadata?.decoderConfig?.description) {
+                            const rawDesc = metadata.decoderConfig.description;
+                            const desc = rawDesc instanceof Uint8Array
+                                ? rawDesc
+                                : new Uint8Array(rawDesc.buffer || rawDesc, rawDesc.byteOffset || 0, rawDesc.byteLength);
+                            if (desc.length >= 12 &&
+                                desc[0] === 0x4f && desc[1] === 0x70 && desc[2] === 0x75 && desc[3] === 0x73 &&
+                                desc[4] === 0x48 && desc[5] === 0x65 && desc[6] === 0x61 && desc[7] === 0x64) {
+                                const actualPreSkip = desc[10] | (desc[11] << 8);
+                                this._opusMetadataChecked = true;
+                                if (actualPreSkip !== expectedPreSkip) {
+                                    console.warn(`Opus encoder pre_skip (${actualPreSkip}) differs from probed OpusHead (${expectedPreSkip}).`);
+                                }
+                            }
+                        }
+
+                        // Detect whether chunk.timestamp is unshifted (Chromium) or shifted by -pre_skip.
+                        if (this._opusTimestampShift === null) {
+                            const firstDts = this._audioPcmFirstDts ?? 0;
+                            if (Math.abs(rawPts - firstDts) <= 2) {
+                                this._opusTimestampShift = 0;
+                            } else if (expectedPreSkip > 0 && Math.abs((rawPts - firstDts) + expectedPreSkip) <= 2) {
+                                this._opusTimestampShift = expectedPreSkip;
+                            } else {
+                                console.warn(`Unexpected initial Opus timestamp ${rawPts} (expected ${firstDts} or ${firstDts - expectedPreSkip}).`);
+                                this._opusTimestampShift = 0;
+                            }
+                        }
+
+                        const mediaPts = rawPts + this._opusTimestampShift;
+                        const endMediaDts = (this._audioFlushing && this._audioPcmEndDts !== null)
+                            ? this._audioPcmEndDts + expectedPreSkip
+                            : -1;
+                        const status = wasm._demuxer_append_opus(
+                            demuxer.ptr, this._aacPtr, chunk.byteLength,
+                            BigInt(mediaPts), BigInt(endMediaDts)
+                        );
+                        if (status < 0) {
+                            throw new Error(`Encoder produced an invalid Opus packet (${chunk.byteLength} bytes).`);
+                        }
+                        if (status > 0) this.audioFramesOut++;
+                    } else {
+                        const packetSamples = Math.round((chunk.duration ?? 1024 * 1000000 / outRate) * outRate / 1000000);
+                        const duration = Math.max(0, Math.min(packetSamples, (this._audioPcmEndDts ?? rawPts + packetSamples) - rawPts));
+                        if (duration) {
+                            wasm._demuxer_append_aac(demuxer.ptr, this._aacPtr, chunk.byteLength, BigInt(rawPts), duration);
+                            this.audioFramesOut++;
+                        }
+                    }
                 } catch (e) { this._encoderError = e; this._encoderWake?.(); }
             },
             error: (e) => { if (generation === this._audioGeneration) { this._encoderError = e; this._encoderWake?.(); } }
         });
 
-        this.audioEncoder.configure(finalConfig);
-        this.log(`Audio encoder configured for ${this.encoderChannels} channels.`);
+        this.audioEncoder.configure(chosen.config);
+        this.log(`Audio encoder configured: ${chosen.id.toUpperCase()} ${this.encoderChannels}ch @ ${outRate} Hz.`);
     }
 
     attachVideo(videoElement) {
@@ -1256,13 +1462,15 @@ class CoreEngine {
             if (this.demuxer) this.demuxer.setTranscodeMode(true);
 
             // Pass the explicitly provided track to the bootloader!
-            await this._bootAudioEncoder(audioTrack);
+            await this._bootAudioEncoder(audioTrack, videoTrack);
         }
     }
 
     _outputMime() {
         const codecs = [this.videoTrack.codec_string];
-        if (this.audioTrack) codecs.push(this.needsAudioTranscode ? 'mp4a.40.2' : this.audioTrack.codec_string);
+        if (this.audioTrack) {
+            codecs.push(this.needsAudioTranscode ? (this.transcodeMimeCodec || 'mp4a.40.2') : this.audioTrack.codec_string);
+        }
         return `video/mp4; codecs="${codecs.join(', ')}"`;
     }
 
@@ -1291,8 +1499,12 @@ class CoreEngine {
         // Opus needs decoder warm-up on every random access, including a switch
         // into an Opus track. FLAC has no inherent preroll; honor track metadata.
         const track = this.audioTrack;
-        const preroll = Math.max(Number(track?.seek_pre_roll_ns || 0),
-            Number(track?.codec_delay_ns || 0), track?.codec_id === 'A_OPUS' ? 80000000 : 0) / 1e9;
+        const isOpus = track?.codec_id === 'A_OPUS' || (this.needsAudioTranscode && this.transcodeCodec === 'opus');
+        const preroll = Math.max(
+            Number(track?.seek_pre_roll_ns || 0),
+            Number(track?.codec_delay_ns || 0),
+            isOpus ? 80000000 : 0
+        ) / 1e9;
         const startTime = Math.max(0, time - preroll);
         if (!this.cueMap.length || startTime < this.cueMap[0].time) return this.firstClusterOffset;
         return this.segmentPayloadStart + Number(this._cueAtTime(startTime).offset);
@@ -1307,20 +1519,20 @@ class CoreEngine {
         const audioDecoderFailure = (mediaError?.code === 3 || mediaError?.code === 4) &&
             /\baudio\b/i.test(diagnostic) && !/\bvideo\b/i.test(diagnostic);
         if (audioDecoderFailure && this.audioTrack && !this.needsAudioTranscode && !this._audioFallbackAttempted) {
-            this._retryAudioAsAac(error).catch(failure => {
-                this._reportError(failure, 'AAC retry failed:');
+            this._retryAudioWithTranscode(error).catch(failure => {
+                this._reportError(failure, 'Audio transcode retry failed:');
             });
         } else if (!this._destroying) {
             this._reportError(error, 'Playback failed:');
         }
     }
 
-    async _retryAudioAsAac(reason) {
+    async _retryAudioWithTranscode(reason) {
         if (this._audioFallbackAttempted || this._destroying) return;
         this._audioFallbackAttempted = true;
         this._forceTranscodeTracks.add(this.audioTrack?.track_number);
         this._retryingAudio = true;
-        this.log(`Native MP4 audio rejected (${reason.message}); retrying with AAC.`);
+        this.log(`Native MP4 audio rejected (${reason.message}); retrying with transcoded audio${avoidCodec ? ` (excluding ${avoidCodec.toUpperCase()})` : ''}.`);
         const video = this.video;
         try {
             const resumeTime = video?.currentTime || 0;
@@ -1352,7 +1564,8 @@ class CoreEngine {
             this.demuxer = this._createDemuxer(this.audioTrack);
             this.needsAudioTranscode = true;
             this.demuxer.setTranscodeMode(true);
-            await this._bootAudioEncoder(this.audioTrack);
+            await this._bootAudioEncoder(this.audioTrack, this.videoTrack, { avoidCodec });
+
             if (this._destroying) return;
             this._needsPlaybackReset = false;
             this.currentOffset = this.firstClusterOffset || 0;
@@ -1407,8 +1620,10 @@ class CoreEngine {
             } catch (error) {
                 if (error?.name === 'NotSupportedError' && this.audioTrack && !this.needsAudioTranscode) {
                     const videoCodec = this.videoTrack.codec_string;
+                    const avoidCodec = this.audioTrack.codec_id === 'A_OPUS' ? 'opus' : null;
                     nativeAudioTypeRejected = isMseTypeSupported(`video/mp4; codecs="${videoCodec}"`) &&
-                        isMseTypeSupported(`video/mp4; codecs="${videoCodec}, mp4a.40.2"`);
+                        (isMseTypeSupported(`video/mp4; codecs="${videoCodec}, mp4a.40.2"`) ||
+                            (avoidCodec !== 'opus' && isMseTypeSupported(`video/mp4; codecs="${videoCodec}, opus"`)));
                 }
                 throw error;
             }
@@ -1425,14 +1640,16 @@ class CoreEngine {
             if (this._destroying || source !== this.mediaSource || id !== this.currentStreamId) return;
 
             this.currentOffset = this._audioSeekOffset(startTime);
+            if (startTime > 0) this.demuxer.reset();
             this.log("▶️ Stream routed to screen. Buffering clusters...");
             this._streamLoop();
 
         } catch (error) {
             if (source !== this.mediaSource || this._retryingAudio || this._destroying) return;
             if (nativeAudioTypeRejected && !this._audioFallbackAttempted) {
-                this._retryAudioAsAac(error).catch(failure => {
-                    this._reportError(failure, 'AAC retry failed:');
+                const avoidCodec = this.audioTrack?.codec_id === 'A_OPUS' ? 'opus' : null;
+                this._retryAudioWithTranscode(error, { avoidCodec }).catch(failure => {
+                    this._reportError(failure, 'Audio transcode retry failed:');
                 });
                 return;
             }
@@ -1497,10 +1714,8 @@ class CoreEngine {
             if (id === this.currentStreamId) {
                 if (error.requiresAudioTranscode && !this.needsAudioTranscode &&
                     !this.isRecording && !this._audioFallbackAttempted) {
-                    // Do not await here: the retry first waits for this stream
-                    // promise to settle before destroying its demuxer.
-                    this._retryAudioAsAac(error).catch(failure => {
-                        this._reportError(failure, 'AAC retry failed:');
+                    this._retryAudioWithTranscode(error).catch(failure => {
+                        this._reportError(failure, 'Audio transcode retry failed:');
                     });
                     return;
                 }
@@ -1656,7 +1871,7 @@ class CoreEngine {
 
     _encodePCM(samples, encoder) {
         const channels = this.encoderChannels;
-        const sampleRate = Math.round(this.audioTrack.sample_rate || 48000);
+        const sampleRate = this.encoderSampleRate || Math.round(this.audioTrack.sample_rate || 48000);
         const total = samples * channels;
         if (this._pcmBuffer.length < total) this._pcmBuffer = new Float32Array(total);
         const ptr = wasm._get_audio_ptr();
@@ -1665,6 +1880,8 @@ class CoreEngine {
             this._pcmBuffer.set(new Float32Array(memory, ptr + channel * 192000 * 4, samples), channel * samples);
         }
         const dts = BigInt(wasm._demuxer_get_last_audio_dts(this.demuxer.ptr));
+        const dtsNum = Number(dts);
+        if (this._audioPcmFirstDts === null) this._audioPcmFirstDts = dtsNum;
         // Without a transfer list AudioData snapshots the supplied samples.
         const data = new AudioData({
             format: 'f32-planar', sampleRate,
@@ -1672,7 +1889,7 @@ class CoreEngine {
             timestamp: Number(dts * 1000000n / BigInt(sampleRate)),
             data: this._pcmBuffer.subarray(0, total)
         });
-        this._audioPcmEndDts = Math.max(this._audioPcmEndDts ?? 0, Number(dts) + samples);
+        this._audioPcmEndDts = Math.max(this._audioPcmEndDts ?? 0, dtsNum + samples);
         try { encoder.encode(data); this.audioFramesIn++; }
         finally { data.close(); }
     }
@@ -1698,7 +1915,12 @@ class CoreEngine {
             if (performance.now() >= deadline) { await yieldThread(); deadline = performance.now() + 4; }
         }
         if (final && id === this.currentStreamId) {
-            await encoder.flush();
+            this._audioFlushing = true;
+            try {
+                await encoder.flush();
+            } finally {
+                this._audioFlushing = false;
+            }
             if (this._encoderError) throw this._encoderError;
         }
     }
@@ -1707,6 +1929,10 @@ class CoreEngine {
         if (id !== this.currentStreamId) return;
         const segment = this.demuxer.get_mp4_segment();
         if (!segment.length) return;
+        if (this._logNextSeekSegment) {
+            this._logNextSeekSegment = false;
+            this._debugVideoSegment(segment);
+        }
         this._performanceStats.segments++;
         this._performanceStats.segmentBytes += segment.length;
         this._performanceStats.maxSegmentBytes = Math.max(this._performanceStats.maxSegmentBytes, segment.length);
@@ -1758,6 +1984,7 @@ class CoreEngine {
             this._clearSubtitleCues();
             this.currentOffset = this._audioSeekOffset(this.video.currentTime);
             this.demuxer.reset();
+            this._logNextSeekSegment = true;
             this._lastEviction = 0;
             this._videoKeyframes = [];
             if (this.needsAudioTranscode) await this._bootAudioEncoder(this.audioTrack);
@@ -1799,6 +2026,7 @@ class CoreEngine {
             this.demuxer.destroy();
             this.audioTrack = track;
             this.demuxer = this._createDemuxer(track);
+            this._lockedTranscodeConfig = null; this._lockedOpusHead = null;
             await this._configureAudioPipeline(this.videoTrack, track);
             if (this._destroying || id !== this.currentStreamId) return;
             this.mp4InitSegment = this.demuxer.init(this.initialHeaderData);
@@ -1808,6 +2036,7 @@ class CoreEngine {
             await this._appendToBuffer(this.mp4InitSegment);
             if (this._destroying || id !== this.currentStreamId) return;
             this.currentOffset = this._audioSeekOffset(time);
+            this.demuxer.reset();
             this._lastEviction = 0;
             this._videoKeyframes = [];
         } catch (error) {
