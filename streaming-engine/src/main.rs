@@ -1197,9 +1197,14 @@ impl Demuxer {
         mp4.extend_from_slice(&[0; 12]);
         mp4.extend_from_slice(&1000u32.to_be_bytes());
         mp4.extend_from_slice(&0u32.to_be_bytes());
-        mp4.extend_from_slice(&0x00020000u32.to_be_bytes());
-        mp4.extend_from_slice(&0x0100u16.to_be_bytes());
-        mp4.extend_from_slice(&[0; 70]);
+        mp4.extend_from_slice(&0x00010000u32.to_be_bytes()); // rate = 1.0
+        mp4.extend_from_slice(&0x0100u16.to_be_bytes()); // volume = 1.0
+        mp4.extend_from_slice(&[0; 10]); // reserved
+        mp4.extend_from_slice(&[
+            0x00, 0x01, 0x00, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x00, 0x01, 0x00, 0x00, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x40, 0x00, 0x00, 0x00,
+        ]); // identity matrix (36 bytes)
+        mp4.extend_from_slice(&[0; 24]); // pre_defined
 
         let next_track_id = if self.audio_track_id > 0 { 3u32 } else { 2u32 };
         mp4.extend_from_slice(&next_track_id.to_be_bytes());
@@ -1339,11 +1344,13 @@ impl Demuxer {
             mp4.extend_from_slice(&2u32.to_be_bytes());
             mp4.extend_from_slice(&[0; 4]);
             mp4.extend_from_slice(&0u32.to_be_bytes());
-            mp4.extend_from_slice(&[0; 16]);
+            mp4.extend_from_slice(&[0; 12]); // reserved(8) + layer(2) + alt_group(2); volume follows below
             mp4.extend_from_slice(&[
-                0x01, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                0x00, 0x01, 0x00, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x40, 0x00, 0x00, 0x00,
-                0, 0, 0, 0, 0, 0, 0, 0,
+                0x01, 0x00, 0x00, 0x00, // volume = 1.0, reserved = 0
+                0x00, 0x01, 0x00, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x00, 0x01, 0x00, 0x00,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x40, 0x00, 0x00,
+                0x00, // identity matrix (36 bytes)
+                0, 0, 0, 0, 0, 0, 0, 0, // width = 0, height = 0 (8 bytes)
             ]);
             end_box(&mut mp4, a_tkhd);
 

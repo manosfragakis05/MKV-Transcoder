@@ -1640,7 +1640,6 @@ class CoreEngine {
             if (this._destroying || source !== this.mediaSource || id !== this.currentStreamId) return;
 
             this.currentOffset = this._audioSeekOffset(startTime);
-            if (startTime > 0) this.demuxer.reset();
             this.log("▶️ Stream routed to screen. Buffering clusters...");
             this._streamLoop();
 
@@ -2007,44 +2006,83 @@ class CoreEngine {
     async switchAudioTrack(newTrackNumber) {
         const track = this.audioTracks.find(t => t.track_number === Number(newTrackNumber));
         if (!track || track === this.audioTrack || !this.video || this.isSeeking || this.isRecording || this._destroying || this._retryingAudio) return;
-        const time = this.video.currentTime;
-        const resume = !this.video.paused;
-        this.video.pause();
+        const video = this.video;
+        const resumeTime = video.currentTime || 0;
+        const resumePlayback = !video.paused;
         this.isSeeking = true;
         try {
             await this._stopStream();
             if (this._destroying) return;
             const id = this.currentStreamId;
             ++this._audioGeneration;
-            if (this.audioEncoder?.state !== 'closed') this.audioEncoder?.close();
+            if (this.audioEncoder && this.audioEncoder.state !== 'closed') {
+                try { this.audioEncoder.close(); } catch (e) { }
+            }
             this.audioEncoder = null;
-            await this._queueBufferOperation(buffer => {
-                if (buffer.buffered.length) buffer.remove(0, this.mediaSource.duration);
-            });
+
+            if (this.sourceBuffer?.updating) {
+                try { this.sourceBuffer.abort(); } catch (e) { }
+            }
+            await this._bufferQueue;
             if (this._destroying || id !== this.currentStreamId) return;
+
             this._clearSubtitleCues();
-            this.demuxer.destroy();
+
+            if (this.mediaSource && this._sourceOpenHandler) {
+                this.mediaSource.removeEventListener('sourceopen', this._sourceOpenHandler);
+            }
+            if (this.mediaSource?.readyState === 'open' && this.sourceBuffer) {
+                try { this.mediaSource.removeSourceBuffer(this.sourceBuffer); } catch (e) { }
+            }
+            if (this._audioResumeHandler) {
+                video.removeEventListener('loadedmetadata', this._audioResumeHandler);
+                this._audioResumeHandler = null;
+            }
+            this.sourceBuffer = null;
+            this._sourceBufferMime = null;
+            video.onerror = null;
+            video.pause();
+            video.removeAttribute('src');
+            video.load();
+            if (this._objectURL) URL.revokeObjectURL(this._objectURL);
+            this._objectURL = null;
+
+            this.demuxer?.destroy();
             this.audioTrack = track;
             this.demuxer = this._createDemuxer(track);
-            this._lockedTranscodeConfig = null; this._lockedOpusHead = null;
+            this._lockedTranscodeConfig = null;
+            this._lockedOpusHead = null;
+            this._audioFallbackAttempted = false;
             await this._configureAudioPipeline(this.videoTrack, track);
             if (this._destroying || id !== this.currentStreamId) return;
-            this.mp4InitSegment = this.demuxer.init(this.initialHeaderData);
-            if (!this.mp4InitSegment.length) throw new Error('Audio track initialization failed.');
-            await this._updateSourceBufferType();
-            if (this._destroying || id !== this.currentStreamId) return;
-            await this._appendToBuffer(this.mp4InitSegment);
-            if (this._destroying || id !== this.currentStreamId) return;
-            this.currentOffset = this._audioSeekOffset(time);
-            this.demuxer.reset();
-            this._lastEviction = 0;
+
+            this._sourceStartTime = resumeTime;
+            this.currentOffset = this.firstClusterOffset || 0;
+            this._eof = false;
+            this._streamError = null;
             this._videoKeyframes = [];
+            this._lastEviction = 0;
+
+            this.mediaSource = new MSE();
+            this._sourceOpenHandler = () => this._onSourceOpen();
+            this.mediaSource.addEventListener('sourceopen', this._sourceOpenHandler);
+            this._objectURL = URL.createObjectURL(this.mediaSource);
+            if (resumeTime > 0) {
+                this._audioResumeHandler = () => {
+                    this._audioResumeHandler = null;
+                    video.currentTime = resumeTime;
+                };
+                video.addEventListener('loadedmetadata', this._audioResumeHandler, { once: true });
+            }
+            video.src = this._objectURL;
+            if (resumePlayback) video.play().catch(() => { });
         } catch (error) {
             this._reportError(error, 'Audio track change failed:');
             throw error;
-        } finally { this.isSeeking = false; }
-        this._streamLoop();
-        if (resume) this.video.play().catch(() => { });
+        } finally {
+            if (video && !this._destroying) video.onerror = () => this._onPlaybackError();
+            this.isSeeking = false;
+        }
     }
 
     // Inside CoreEngine
